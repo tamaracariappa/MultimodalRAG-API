@@ -1,0 +1,16 @@
+# Runtime pins: the exact versions installed in .venv (PLAN.md §1.4).
+fastapi[standard]==0.165.0      # uvicorn 0.54.0, starlette 1.10.0, python-multipart 0.0.34, httpx 0.28.1
+pymongo==4.20.2
+dnspython==2.9.2
+certifi==2026.11.20
+openai==3.59.0
+pydantic-settings==2.16.3
+python-dotenv==1.2.4
+pymupdf==2.2                    # always `import pymupdf`, never `import fitz`
+numpy==2.4.6                    # the ported figures.py imports numpy (Slice 3)
+pillow==13.0.0
+python-pptx==1.0.2
+python-docx==1.2.0
+openpyxl==3.1.5
+filetype==1.2.0
+defusedxml==0.7.1               # openpyxl hardens its XML parsing only when present
