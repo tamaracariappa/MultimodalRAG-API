@@ -56,6 +56,11 @@ class Settings(BaseSettings):
     openai_pricing_version: str = "2026-11-26"
     usage_fallback_path: Path = Path("logs/usage_fallback.jsonl")
     max_vision_calls_per_ingest: int = Field(100, ge=1)
+    vision_concurrency: int = Field(4, ge=1)
+    ingest_workers: int = Field(2, ge=1)
+    pdf_find_tables: bool = True
+    figure_cache_items: int = Field(256, ge=1)
+    figure_base64_max: int = Field(3, ge=0)
 
     upload_dir: Path = Path("uploads")
     max_upload_mb: int = Field(50, ge=1)
@@ -100,10 +105,34 @@ class Settings(BaseSettings):
 
 
 def config_fingerprint(settings: Settings) -> str:
-    """16 hex chars over everything that shapes stored rows; a change re-ingests unchanged files."""
+    """16 hex chars over everything that shapes stored rows (Appendix B); a change re-ingests
+    unchanged files. Grading/answer settings and MAX_VISION_CALLS_PER_INGEST are left out on purpose."""
+    # Imported here: these modules import app.config themselves.
+    from app.extractors import figures
+    from app.extractors.base import VISION_MAX_EDGE
+    from app.extractors.pdf import VECTOR_DRAWING_DPI
+    from app.rag import chunking
+    from app.rag.openai_client import PROMPT_SHA
+
     payload = {
         "extractor_version": EXTRACTOR_VERSION,
         "embedding_model": settings.embedding_model,
         "embedding_dimensions": settings.embedding_dimensions,
+        "chunking": {
+            "child_chars": chunking.CHILD_CHARS,
+            "child_overlap": chunking.CHILD_OVERLAP,
+            "parent_max_chars": chunking.PARENT_MAX_CHARS,
+            "figure_max_chars": chunking.FIGURE_MAX_CHARS,
+            "caption_chars": chunking.CAPTION_CHARS,
+            "header_max_chars": chunking.HEADER_MAX_CHARS,
+            "separators": chunking.SEPARATORS,
+        },
+        "pdf_find_tables": settings.pdf_find_tables,
+        "vector_drawing_dpi": VECTOR_DRAWING_DPI,
+        "figures": figures.SETTINGS,
+        "vision_model": settings.vision_model,
+        "vision_detail": settings.vision_detail,
+        "prompt_sha": PROMPT_SHA,
+        "vision_max_edge": VISION_MAX_EDGE,
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]

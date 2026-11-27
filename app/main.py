@@ -8,6 +8,7 @@ import logging
 import re
 import uuid
 from collections.abc import AsyncIterator
+from concurrent.futures import Executor, ThreadPoolExecutor
 from contextlib import asynccontextmanager
 from http import HTTPStatus
 
@@ -22,9 +23,10 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import __version__
-from app.api import documents, health, usage
+from app.api import documents, figures, health, usage
 from app.config import Settings
 from app.errors import AppError, error_response
+from app.rag.ingest import JobRunner
 from app.rag.openai_client import AIClient
 from app.storage.mongo_store import MongoStore
 
@@ -137,9 +139,10 @@ def create_app(
     *,
     mongo_client: MongoClient | None = None,
     openai_client: object | None = None,
+    executor: Executor | None = None,
 ) -> FastAPI:
     """Build the service. Uvicorn calls it without arguments (settings from .env); tests inject
-    the settings, mongomock and a fake OpenAI client."""
+    the settings, mongomock, a fake OpenAI client and an executor that runs jobs inline."""
     settings = settings or Settings()
     logging.basicConfig(
         level=settings.log_level.upper(),
@@ -157,6 +160,9 @@ def create_app(
                 appname="multimodal-rag-api",
                 tz_aware=True,
             )
+        # A1: a bounded pool of ingest workers, owned here; PyMuPDF work inside it is serialised
+        # by MUPDF_LOCK (one process, §7 Q6).
+        pool = executor or ThreadPoolExecutor(max_workers=settings.ingest_workers, thread_name_prefix="ingest")
         try:
             store = MongoStore(client[settings.mongodb_db])
             store.ping()  # fail fast: the service is useless without its database
@@ -166,8 +172,13 @@ def create_app(
             app.state.vector_index = store.vector_index_state(
                 settings.vector_index_name, settings.embedding_dimensions
             )
+            app.state.jobs = JobRunner(settings, store, app.state.ai_client, pool)
+            app.state.jobs.recover()  # §3.8 F: before the first request
             yield
         finally:
+            if executor is None:
+                # Running jobs finish; jobs still waiting stay queued in MongoDB for the next start.
+                pool.shutdown(cancel_futures=True)
             if mongo_client is None:
                 client.close()
 
@@ -180,6 +191,7 @@ def create_app(
         openapi_url="/openapi.json" if settings.enable_docs else None,
     )
     app.state.settings = settings
+    app.state.figure_cache = figures.FigureCache(settings.figure_cache_items)
     # The last middleware added runs first: the request id exists before the guard can answer 413.
     app.add_middleware(BodySizeGuard, upload_limit=(settings.max_upload_mb + 1) * MIB)
     app.add_middleware(RequestIdMiddleware)
@@ -189,5 +201,6 @@ def create_app(
     app.add_exception_handler(Exception, _on_unexpected_error)
     app.include_router(health.router)
     app.include_router(documents.router)
+    app.include_router(figures.router)
     app.include_router(usage.router)
     return app

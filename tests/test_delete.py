@@ -1,9 +1,18 @@
 """PLAN.md §3.8 D: DELETE hides the source first, cancels a queued job, removes rows and files."""
 
+from concurrent.futures import Executor
+from unittest.mock import Mock
+
 import pytest
 
 from app.storage.mongo_store import utcnow
 from factories import INGEST_HEADERS, pdf_bytes
+
+
+@pytest.fixture
+def executor():
+    """Delete tests: accepted jobs stay queued."""
+    return Mock(spec=Executor)
 
 
 def delete(client, source_id):

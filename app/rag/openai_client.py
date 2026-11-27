@@ -1,6 +1,7 @@
 """The only module that imports `openai` (PLAN.md §5.6). Every call goes through AIClient._call,
 which times it, prices it and writes exactly one api_usage row, success or error (§3.6)."""
 
+import hashlib
 import logging
 import re
 import time
@@ -38,6 +39,7 @@ in any stack, flow or pipeline, and the key values, units and trends of any char
 No preamble, no speculation beyond what is shown.
 
 Text printed around the figure: {caption}"""
+PROMPT_SHA = hashlib.sha256(VISION_PROMPT.encode()).hexdigest()[:8]
 
 
 class Grade(BaseModel):

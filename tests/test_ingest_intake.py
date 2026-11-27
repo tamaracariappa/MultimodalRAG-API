@@ -1,6 +1,8 @@
 """PLAN.md §3.8 A and C: durable intake, the project-scoped source lock on mongomock 4.3.0, rollback."""
 
 import hashlib
+from concurrent.futures import Executor
+from unittest.mock import Mock
 
 import pytest
 from pymongo.errors import DuplicateKeyError
@@ -15,6 +17,12 @@ INGEST_URL = "/api/v1/documents/ingest"
 PDF = pdf_bytes()
 PDF_HASH = hashlib.sha256(PDF).hexdigest()
 LIVE_JOB = "a" * 32
+
+
+@pytest.fixture
+def executor():
+    """Intake tests: accepted jobs stay queued (tests/test_ingest_job.py runs them)."""
+    return Mock(spec=Executor)
 
 
 def ingest(client, *, project_id="demo", source_id="doc-pdf-1", headers=None, **fields):
@@ -222,6 +230,30 @@ def test_failed_job_insert_restores_the_pre_image(make_client, db, upload_dir, m
     assert ingest(client).status_code == 500
     assert db.sources.find_one({"_id": "doc-pdf-1"}) == before
     assert stored_files(upload_dir) == []  # the file this request moved in was removed again
+
+
+def test_unschedulable_job_is_failed_and_the_lock_released(make_client, db, upload_dir, monkeypatch):
+    client = make_client(raise_server_exceptions=False)
+
+    def shut_down(_job_id):
+        raise RuntimeError("cannot schedule new futures after shutdown")
+
+    monkeypatch.setattr(client.app.state.jobs, "submit", shut_down)
+    assert ingest(client).status_code == 500
+    job = db.jobs.find_one()
+    assert (job["status"], job["error"]) == (
+        "failed",
+        {"type": "RuntimeError", "message": "The job could not be scheduled."},
+    )
+    assert db.sources.count_documents({}) == 0  # the source this request created is gone again
+    assert stored_files(upload_dir) == []
+
+
+def test_accepted_job_is_submitted_with_the_intake_request_id(client, db):
+    response = ingest(client, headers={"X-Request-ID": "req-intake-1"})
+    job_id = response.json()["job_id"]
+    client.app.state.jobs.executor.submit.assert_called_once_with(client.app.state.jobs.run_job, job_id)
+    assert db.jobs.find_one({"_id": job_id})["request_id"] == "req-intake-1"
 
 
 # --- source lock parity on mongomock 4.3.0 (Atlas is authoritative: Postman 1.6 / 1.6b) ---

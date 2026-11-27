@@ -48,6 +48,8 @@ class FakeOpenAI:
         self.calls.append((endpoint, kwargs))
         assert self.results, f"unexpected OpenAI call: {endpoint}"
         result = self.results.pop(0)
+        if callable(result):  # builds the result from the request, like embed_inputs
+            result = result(**kwargs)
         if isinstance(result, BaseException):
             raise result
         return result
@@ -85,6 +87,11 @@ def embedding_response(count: int = 1, *, dimensions: int = 1536, prompt_tokens:
     )
     response._request_id = "req_embedding"
     return response
+
+
+def embed_inputs(**request: Any) -> CreateEmbeddingResponse:
+    """A queued result that answers one embeddings request of any size: one vector per input."""
+    return embedding_response(len(request["input"]))
 
 
 def parsed_response(

@@ -3,6 +3,7 @@
 The client filename never appears in a path: originals live at <upload_dir>/<source_id>/<file_hash><ext>.
 """
 
+import hashlib
 import os
 import shutil
 import uuid
@@ -36,6 +37,20 @@ def store_upload(tmp: Path, upload_dir: Path, source_id: str, file_hash: str, su
 
 def remove_file(storage_ref: StorageRef) -> None:
     Path(storage_ref["path"]).unlink(missing_ok=True)
+
+
+def remove_other_files(upload_dir: Path, source_id: str, keep: StorageRef) -> None:
+    """Delete every stored version of the source except `keep` (§3.8 B6). Callers hold the
+    source's lock, so no upload can be arriving meanwhile."""
+    kept = Path(keep["path"]).resolve()
+    for path in (upload_dir / source_id).glob("*"):  # nothing when the folder is gone
+        if path.resolve() != kept:
+            path.unlink()
+
+
+def file_sha256(path: Path) -> str:
+    with path.open("rb") as file:
+        return hashlib.file_digest(file, "sha256").hexdigest()
 
 
 def remove_source_files(upload_dir: Path, source_id: str) -> None:

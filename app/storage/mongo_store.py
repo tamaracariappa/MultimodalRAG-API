@@ -1,5 +1,5 @@
-"""MongoDB access (PLAN.md §3): startup indexes, the per-source lock, jobs, the delete protocol
-and the api_usage ledger.
+"""MongoDB access (PLAN.md §3): startup indexes, the per-source lock, jobs, the ingest generation
+swap, the figure-summary cache, the delete protocol, the read guard and the api_usage ledger.
 
 Every write is a single-document atomic operation; multi-step protocols are ordered so that a
 crash leaves either the old or the new state visible (§3.8).
@@ -9,6 +9,7 @@ import logging
 from datetime import UTC, datetime
 from typing import Any
 
+from pymongo import ReturnDocument
 from pymongo.database import Database
 from pymongo.errors import DuplicateKeyError
 
@@ -60,6 +61,7 @@ class MongoStore:
         self.parents = db["parents"]
         self.sources = db["sources"]
         self.jobs = db["jobs"]
+        self.summaries = db["figure_summaries"]
         self.usage = db["api_usage"]
 
     def ping(self) -> None:
@@ -154,8 +156,9 @@ class MongoStore:
         file: Doc,
         options: Doc,
         client_tag: str | None,
+        request_id: str,
     ) -> None:
-        """A queued job (§3.5); the executor claims it from Slice 3 on."""
+        """A queued job (§3.5). request_id is the intake request's, stamped on the job's ledger rows."""
         self.jobs.insert_one(
             {
                 "_id": job_id,
@@ -167,6 +170,7 @@ class MongoStore:
                 "file": file,
                 "options": options,
                 "client_tag": client_tag,
+                "request_id": request_id,
                 "counts": None,
                 "error": None,
                 "created_at": utcnow(),
@@ -177,6 +181,102 @@ class MongoStore:
 
     def get_job(self, job_id: str) -> Doc | None:
         return self.jobs.find_one({"_id": job_id})
+
+    def find_jobs(self, status: str) -> list[Doc]:
+        return list(self.jobs.find({"status": status}).sort("created_at", 1))
+
+    def find_sources(self, status: str) -> list[Doc]:
+        return list(self.sources.find({"status": status}))
+
+    def claim_job(self, job_id: str) -> Doc | None:
+        """B1: queued -> running. None when the job was cancelled or claimed already."""
+        return self.jobs.find_one_and_update(
+            {"_id": job_id, "status": "queued"},
+            {"$set": {"status": "running", "started_at": utcnow()}},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    def set_stage(self, job_id: str, stage: str) -> None:
+        self.jobs.update_one({"_id": job_id}, {"$set": {"stage": stage}})
+
+    def finish_job(self, job_id: str, status: str, *, counts: Doc | None = None, error: Doc | None = None) -> None:
+        self.jobs.update_one(
+            {"_id": job_id}, {"$set": {"status": status, "counts": counts, "error": error, "finished_at": utcnow()}}
+        )
+
+    # --- ingest generation swap (§3.8 B) ---
+
+    def start_processing(self, source_id: str, job_id: str) -> bool:
+        """B2: queued -> processing, only while job_id still holds the source's lock."""
+        result = self.sources.update_one(
+            {"_id": source_id, "status": "queued", "current_job_id": job_id},
+            {"$set": {"status": "processing", "updated_at": utcnow()}},
+        )
+        return result.matched_count == 1
+
+    def insert_parents(self, parents: list[Doc]) -> None:
+        if parents:
+            self.parents.insert_many(parents)
+
+    def insert_chunks(self, chunks: list[Doc]) -> None:
+        self.chunks.insert_many(chunks)
+
+    def publish(self, source_id: str, job_id: str, live: Doc) -> bool:
+        """B5, the only visibility switch: one single-document update makes job_id the live version.
+        The source stays locked (processing) until release_source, after the cleanup."""
+        now = utcnow()
+        result = self.sources.update_one(
+            {"_id": source_id, "status": "processing", "current_job_id": job_id},
+            {"$set": {**live, "active_ingest_id": job_id, "last_error": None, "ingested_at": now, "updated_at": now}},
+        )
+        return result.matched_count == 1
+
+    def delete_stale(self, source_id: str, job_id: str) -> None:
+        """B6: every version of the source other than job_id's (the previous one and any orphans)."""
+        stale = {"source_id": source_id, "ingest_id": {"$ne": job_id}}
+        self.chunks.delete_many(stale)
+        self.parents.delete_many(stale)
+
+    def release_source(self, source_id: str, job_id: str) -> None:
+        self.sources.update_one(
+            {"_id": source_id, "status": "processing", "current_job_id": job_id},
+            {"$set": {"status": "ready", "updated_at": utcnow()}},
+        )
+
+    def delete_version(self, source_id: str, job_id: str) -> None:
+        """Rollback: only the rows written under ingest_id = job_id."""
+        version = {"source_id": source_id, "ingest_id": job_id}
+        self.chunks.delete_many(version)
+        self.parents.delete_many(version)
+
+    def fail_source(self, source_id: str, job_id: str, error: Doc) -> None:
+        """Release a failed job's lock. The live-version fields stay, so the previous version stays
+        queryable; a source DELETE has since taken (deleting) is left alone."""
+        self.sources.update_one(
+            {"_id": source_id, "current_job_id": job_id, "status": {"$in": ["queued", "processing"]}},
+            {"$set": {"status": "failed", "last_error": error, "updated_at": utcnow()}},
+        )
+
+    # --- figure_summaries (§3.4) ---
+
+    def cached_summaries(self, keys: list[str]) -> dict[str, str]:
+        """One $in lookup: summary_key -> summary."""
+        return {doc["_id"]: doc["summary"] for doc in self.summaries.find({"_id": {"$in": keys}}, {"summary": 1})}
+
+    def cache_summary(self, key: str, doc: Doc) -> None:
+        """First writer wins ($setOnInsert): a stored summary is never overwritten."""
+        self.summaries.update_one({"_id": key}, {"$setOnInsert": doc}, upsert=True)
+
+    # --- read guard (§3.8 G) ---
+
+    def active_figure(self, parent_id: str) -> Doc | None:
+        """A figure parent of its source's live version, else None (superseded, rolled back,
+        deleting or deleted rows are never served)."""
+        parent = self.parents.find_one({"_id": parent_id, "content_type": "figure"})
+        if parent is None:
+            return None
+        source = self.sources.find_one({"_id": parent["source_id"]}, {"active_ingest_id": 1})
+        return parent if source is not None and source.get("active_ingest_id") == parent["ingest_id"] else None
 
     # --- delete (§3.8 D) ---
 

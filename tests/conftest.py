@@ -1,5 +1,5 @@
 """Offline guard (PLAN.md §6.0): settings never read .env, sockets cannot leave the machine,
-MongoDB is mongomock in-process and OpenAI is FakeOpenAI."""
+MongoDB is mongomock in-process, OpenAI is FakeOpenAI and ingest jobs run inline."""
 
 import contextlib
 import socket
@@ -63,16 +63,31 @@ def fake_openai() -> FakeOpenAI:
     return FakeOpenAI()
 
 
+class InlineExecutor:
+    """Runs each submitted job at once, in the calling thread: deterministic ingest tests."""
+
+    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> None:
+        fn(*args, **kwargs)
+
+
+@pytest.fixture
+def executor() -> Any:
+    """Intake-only modules override this with a mock executor, so their jobs stay queued."""
+    return InlineExecutor()
+
+
 @pytest.fixture
 def make_client(
-    upload_dir: Path, mongo: mongomock.MongoClient, fake_openai: FakeOpenAI
+    upload_dir: Path, mongo: mongomock.MongoClient, fake_openai: FakeOpenAI, executor: Any
 ) -> Iterator[Callable[..., TestClient]]:
-    """Build TestClients with setting overrides; each runs the real lifespan against mongomock."""
+    """Build TestClients with setting overrides (and optionally `executor=`); each runs the real
+    lifespan, startup recovery included, against the shared mongomock."""
     with contextlib.ExitStack() as stack:
 
         def build(*, raise_server_exceptions: bool = True, **overrides: Any) -> TestClient:
+            jobs_executor = overrides.pop("executor", executor)
             settings = make_settings(upload_dir, **overrides)
-            app = create_app(settings, mongo_client=mongo, openai_client=fake_openai)
+            app = create_app(settings, mongo_client=mongo, openai_client=fake_openai, executor=jobs_executor)
             return stack.enter_context(TestClient(app, raise_server_exceptions=raise_server_exceptions))
 
         yield build

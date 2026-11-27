@@ -10,6 +10,7 @@ from fastapi.security import APIKeyHeader
 
 from app.config import Settings
 from app.errors import AppError
+from app.rag.ingest import JobRunner
 from app.storage.mongo_store import MongoStore
 
 CLIENT_TAG_RE = re.compile(r"[a-z0-9_-]{1,32}")
@@ -24,6 +25,10 @@ def get_store(request: Request) -> MongoStore:
     return request.app.state.store
 
 
+def get_jobs(request: Request) -> JobRunner:
+    return request.app.state.jobs
+
+
 def get_request_id(request: Request) -> str:
     return request.state.request_id
 
@@ -35,6 +40,7 @@ def get_client_tag(x_client_tag: Annotated[str | None, Header()] = None) -> str 
 
 SettingsDep = Annotated[Settings, Depends(get_settings)]
 StoreDep = Annotated[MongoStore, Depends(get_store)]
+JobsDep = Annotated[JobRunner, Depends(get_jobs)]
 RequestIdDep = Annotated[str, Depends(get_request_id)]
 ClientTagDep = Annotated[str | None, Depends(get_client_tag)]
 

@@ -7,9 +7,9 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, Path, Response, UploadFile
 
-from app.api.deps import ClientTagDep, RequestIdDep, SettingsDep, StoreDep, require_scope
+from app.api.deps import ClientTagDep, JobsDep, RequestIdDep, SettingsDep, StoreDep, require_scope
 from app.config import config_fingerprint
-from app.errors import AppError, source_not_found, source_project_mismatch
+from app.errors import AppError, source_busy, source_not_found, source_project_mismatch
 from app.rag.usage import job_usage_block
 from app.schemas import (
     ID_PATTERN,
@@ -22,6 +22,7 @@ from app.schemas import (
     JobResponse,
 )
 from app.storage import document_reader
+from app.storage.mongo_store import BUSY_STATUSES
 from app.validation.uploads import validate_upload
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,7 @@ def ingest_document(
     project_id: Annotated[str, Form(pattern=ID_PATTERN)],
     store: StoreDep,
     settings: SettingsDep,
+    jobs: JobsDep,
     client_tag: ClientTagDep,
     request_id: RequestIdDep,
     source_id: Annotated[str | None, Form(pattern=ID_PATTERN)] = None,
@@ -57,6 +59,9 @@ def ingest_document(
         source = store.get_source(sid)
         if source is not None and source["project_id"] != project_id:
             raise source_project_mismatch(sid)
+        if source is not None and source["status"] in BUSY_STATUSES:
+            # Before the unchanged rule: the live file may be about to be replaced by the busy job.
+            raise source_busy(sid)
         fingerprint = config_fingerprint(settings)
         if source is not None and not force and store.is_unchanged(source, upload.file_hash, fingerprint):
             response.status_code = 200
@@ -64,7 +69,7 @@ def ingest_document(
 
         job_id = uuid.uuid4().hex
         pre_image = store.lock_source(sid, project_id, job_id)
-        created = False
+        created = queued = False
         try:
             storage_ref, created = document_reader.store_upload(
                 upload.path, settings.upload_dir, sid, upload.file_hash, upload.suffix
@@ -84,12 +89,19 @@ def ingest_document(
                 },
                 options={"force": force, "max_vision_calls": settings.max_vision_calls_per_ingest},
                 client_tag=client_tag,
+                request_id=request_id,
             )
-        except Exception:
-            # §3.8 A8: release the lock exactly as found and drop a file this request created.
+            queued = True
+            jobs.submit(job_id)
+        except Exception as exc:
+            # §3.8 A8: release the lock exactly as found, drop a file this request created and fail
+            # a job that could not be scheduled.
             store.unlock_source(sid, job_id, pre_image)
             if created:
                 document_reader.remove_file(storage_ref)
+            if queued:
+                error = {"type": type(exc).__name__, "message": "The job could not be scheduled."}
+                store.finish_job(job_id, "failed", error=error)
             raise
     finally:
         upload.path.unlink(missing_ok=True)
