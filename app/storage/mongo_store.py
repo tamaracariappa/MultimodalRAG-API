@@ -1,4 +1,5 @@
-"""MongoDB access (PLAN.md §3): startup indexes, the per-source lock, jobs and the delete protocol.
+"""MongoDB access (PLAN.md §3): startup indexes, the per-source lock, jobs, the delete protocol
+and the api_usage ledger.
 
 Every write is a single-document atomic operation; multi-step protocols are ordered so that a
 crash leaves either the old or the new state visible (§3.8).
@@ -31,6 +32,20 @@ INDEXES: list[tuple[str, list[tuple[str, int]], Doc]] = [
     ("api_usage", [("job_id", 1)], {"name": "job_id", "sparse": True}),
 ]
 
+# §3.6 ledger counters, summed by every usage aggregation together with estimated_cost_usd.
+USAGE_TOKEN_FIELDS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_tokens",
+    "cache_write_30m_tokens",
+    "cache_write_12h_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+)
+# §4.2: the single $group key; Python rolls the groups up into totals and by_* breakdowns.
+USAGE_KEYS = ("day", "operation", "model", "environment", "client_tag", "status")
+
 
 def utcnow() -> datetime:
     return datetime.now(UTC)
@@ -45,6 +60,7 @@ class MongoStore:
         self.parents = db["parents"]
         self.sources = db["sources"]
         self.jobs = db["jobs"]
+        self.usage = db["api_usage"]
 
     def ping(self) -> None:
         self.db.command("ping")
@@ -192,3 +208,24 @@ class MongoStore:
     def finish_delete(self, source_id: str) -> None:
         """D4: jobs (TTL), api_usage (audit) and figure_summaries (shared cache) are kept on purpose."""
         self.sources.delete_one({"_id": source_id, "status": "deleting"})
+
+    # --- api_usage (§3.6) ---
+
+    def insert_usage(self, record: Doc) -> None:
+        self.usage.insert_one(record)
+
+    def usage_summary_groups(self, start: str, end: str, filters: Doc) -> list[Doc]:
+        """§4.2: ledger groups for the inclusive YYYY-MM-DD range and the non-null filters."""
+        match = {"day": {"$gte": start, "$lte": end}}
+        match |= {name: value for name, value in filters.items() if value is not None}
+        return self._usage_groups(match)
+
+    def job_usage(self, job_id: str) -> list[Doc]:
+        """Ledger groups of one ingest or backfill job, for the `usage` block of GET /jobs/{id}."""
+        return self._usage_groups({"job_id": job_id})
+
+    def _usage_groups(self, match: Doc) -> list[Doc]:
+        """One $match and one $group on USAGE_KEYS (`day` is stored: mongomock has no $dateTrunc)."""
+        sums = {name: {"$sum": f"${name}"} for name in (*USAGE_TOKEN_FIELDS, "estimated_cost_usd")}
+        group = {"_id": {key: f"${key}" for key in USAGE_KEYS}, "calls": {"$sum": 1}, **sums}
+        return list(self.usage.aggregate([{"$match": match}, {"$group": group}]))

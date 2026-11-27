@@ -28,6 +28,7 @@ TEST_VALUES: dict[str, Any] = {
     "query_api_keys": QUERY_KEY,
     "mongodb_uri": "mongodb://offline.invalid:27017",
     "mongodb_db": TEST_DB,
+    "openai_api_key": "",  # never a real key, even if the shell exports one: tests inject FakeOpenAI
 }
 
 

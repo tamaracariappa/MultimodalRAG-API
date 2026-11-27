@@ -22,9 +22,10 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import __version__
-from app.api import documents, health
+from app.api import documents, health, usage
 from app.config import Settings
 from app.errors import AppError, error_response
+from app.rag.openai_client import AIClient
 from app.storage.mongo_store import MongoStore
 
 logger = logging.getLogger(__name__)
@@ -131,8 +132,14 @@ async def _on_unexpected_error(request: Request, exc: Exception) -> JSONResponse
     return error_response(_request_id(request), 500, "internal_error", "An unexpected error occurred.")
 
 
-def create_app(settings: Settings | None = None, *, mongo_client: MongoClient | None = None) -> FastAPI:
-    """Build the service. Uvicorn calls it without arguments (settings from .env); tests inject both."""
+def create_app(
+    settings: Settings | None = None,
+    *,
+    mongo_client: MongoClient | None = None,
+    openai_client: object | None = None,
+) -> FastAPI:
+    """Build the service. Uvicorn calls it without arguments (settings from .env); tests inject
+    the settings, mongomock and a fake OpenAI client."""
     settings = settings or Settings()
     logging.basicConfig(
         level=settings.log_level.upper(),
@@ -155,6 +162,7 @@ def create_app(settings: Settings | None = None, *, mongo_client: MongoClient | 
             store.ping()  # fail fast: the service is useless without its database
             store.ensure_indexes(settings.job_ttl_days)
             app.state.store = store
+            app.state.ai_client = AIClient(settings, store, openai_client)
             app.state.vector_index = store.vector_index_state(
                 settings.vector_index_name, settings.embedding_dimensions
             )
@@ -181,4 +189,5 @@ def create_app(settings: Settings | None = None, *, mongo_client: MongoClient | 
     app.add_exception_handler(Exception, _on_unexpected_error)
     app.include_router(health.router)
     app.include_router(documents.router)
+    app.include_router(usage.router)
     return app

@@ -27,6 +27,21 @@ class AppError(HTTPException):
         self.details = details
 
 
+class UpstreamUnavailableError(AppError):
+    """OpenAI failed after SDK retries, returned unusable output, or has no key configured (§4.1).
+
+    Being an AppError, it is rendered by the shared HTTPException handler as the 503 envelope.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(
+            503,
+            "upstream_unavailable",
+            "The AI service is unavailable; retry shortly.",
+            headers={"Retry-After": "10"},
+        )
+
+
 def source_not_found(source_id: str) -> AppError:
     return AppError(404, "source_not_found", f"Source '{source_id}' was not found.")
 

@@ -10,6 +10,7 @@ from fastapi import APIRouter, Depends, File, Form, Path, Response, UploadFile
 from app.api.deps import ClientTagDep, RequestIdDep, SettingsDep, StoreDep, require_scope
 from app.config import config_fingerprint
 from app.errors import AppError, source_not_found, source_project_mismatch
+from app.rag.usage import job_usage_block
 from app.schemas import (
     ID_PATTERN,
     JOB_ID_PATTERN,
@@ -104,7 +105,8 @@ def get_job(job_id: JobId, store: StoreDep) -> JobResponse:
     job = store.get_job(job_id)
     if job is None:
         raise AppError(404, "job_not_found", f"Job '{job_id}' was not found.")
-    return JobResponse.model_validate(job | {"job_id": job["_id"]})
+    usage = job_usage_block(store.job_usage(job_id))
+    return JobResponse.model_validate(job | {"job_id": job["_id"], "usage": usage})
 
 
 @router.get("/documents/{source_id}")
