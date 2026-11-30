@@ -35,7 +35,15 @@ def test_every_ai_call_requires_a_keyword_only_ctx():
         for name, method in inspect.getmembers(AIClient, inspect.isfunction)
         if not name.startswith("_") or name == "_call"
     }
-    assert set(methods) == {"embed", "summarize_figure", "grade_parents", "rewrite_query", "generate_answer", "_call"}
+    assert set(methods) == {
+        "embed",
+        "summarize_figure",
+        "ocr_page",
+        "grade_parents",
+        "rewrite_query",
+        "generate_answer",
+        "_call",
+    }
     for name, method in methods.items():
         ctx = inspect.signature(method).parameters["ctx"]
         assert ctx.kind is inspect.Parameter.KEYWORD_ONLY, name

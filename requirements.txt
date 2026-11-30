@@ -1,5 +1,6 @@
 # Runtime pins: the exact versions installed in .venv (PLAN.md §1.4).
 fastapi[standard]==0.165.0      # uvicorn 0.54.0, starlette 1.10.0, python-multipart 0.0.34, httpx 0.28.1
+httpx==0.28.1                   # public S3 fetches (document_reader); also pulled in by fastapi[standard]
 pymongo==4.20.2
 dnspython==2.9.2
 certifi==2026.11.20

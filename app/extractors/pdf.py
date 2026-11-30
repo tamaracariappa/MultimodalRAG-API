@@ -1,10 +1,12 @@
-"""PDF text, tables and figures with PyMuPDF (PLAN.md §5.3, §5.4), and figure rendering.
+"""PDF text, tables and figures with PyMuPDF (PLAN.md §5.3, §5.4), scanned-page detection, and
+figure and page rendering.
 
 PyMuPDF is not thread-safe: every call into it holds the process-wide MUPDF_LOCK, taken per page
 and per render, so a figure request waits for one page of an ingest, never a whole document.
 _squash, _inside, _lead_in, _caption and _raster_bytes are ported from the base pipeline.
 """
 
+import hashlib
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -14,11 +16,26 @@ import pymupdf
 
 from app.config import Settings
 from app.extractors import figures
-from app.extractors.base import ExtractedTable, ExtractedText, Extraction, FigureCandidate
+from app.extractors.base import (
+    VISION_MAX_EDGE,
+    ExtractedTable,
+    ExtractedText,
+    Extraction,
+    FigureCandidate,
+    OcrPageCandidate,
+)
 from app.rag.chunking import CAPTION_CHARS
 from app.validation.uploads import MUPDF_LOCK
 
 VECTOR_DRAWING_DPI = 180  # vector figure render resolution (fingerprinted)
+
+# Scanned pages (fingerprinted). A page is sent to OCR when its text layer is shorter than
+# OCR_MIN_PAGE_CHARS and it is not blank: one placed image covers OCR_RASTER_COVERAGE of it (a
+# scan) or it holds OCR_MIN_DRAWINGS paths (text drawn as outlines).
+OCR_MIN_PAGE_CHARS = 50
+OCR_DPI = 180
+OCR_RASTER_COVERAGE = 0.50
+OCR_MIN_DRAWINGS = 20
 
 # A PyMuPDF text block tuple: (x0, y0, x1, y1, text, block_no, block_type).
 _BLOCK_Y0, _BLOCK_TEXT, _BLOCK_TYPE = 1, 4, 6
@@ -26,7 +43,8 @@ _TEXT_BLOCK = 0
 
 
 def extract(path: Path, filename: str, settings: Settings) -> Extraction:
-    """Per page: one text unit (table cells left out), its tables and its figure candidates."""
+    """Per page: one text unit (table cells left out), its tables and its figure candidates, or,
+    for a scanned page, only an OCR candidate."""
     with MUPDF_LOCK:
         document = pymupdf.open(path, filetype="pdf")
         units = document.page_count
@@ -34,6 +52,7 @@ def extract(path: Path, filename: str, settings: Settings) -> Extraction:
     tables: list[ExtractedTable] = []
     records: list[dict[str, Any]] = []
     skips: list[figures.Skip] = []
+    ocr_pages: list[OcrPageCandidate] = []
     try:
         # One get_image_info per page, read up front: a logo only repeats once every page is seen.
         page_images = []
@@ -43,17 +62,18 @@ def extract(path: Path, filename: str, settings: Settings) -> Extraction:
         repeated = figures.repeated_hashes(page_images)
         for number in range(units):
             with MUPDF_LOCK:
-                text, page_tables, page_records = _page(
+                text, page_tables, page_records, ocr = _page(
                     document[number], page_images[number], repeated, settings.pdf_find_tables, skips
                 )
             texts += [text] if text else []
             tables += page_tables
             records += page_records
+            ocr_pages += [ocr] if ocr else []
     finally:
         with MUPDF_LOCK:
             document.close()
     records = figures.drop_repeated(records, skips)
-    return Extraction(units, texts, tables, [_candidate(record, filename) for record in records], skips, [])
+    return Extraction(units, texts, tables, [_candidate(record, filename) for record in records], skips, [], ocr_pages)
 
 
 def render_figure(path: Path, figure_locator: dict[str, Any]) -> bytes:
@@ -69,18 +89,25 @@ def render_figure(path: Path, figure_locator: dict[str, Any]) -> bytes:
         return _raster_bytes(document, figure_locator["xref"])
 
 
+def render_ocr_page(path: Path, page: int) -> bytes:
+    """A scanned page (1-based) as PNG, pixel for pixel what extract() hashed."""
+    with MUPDF_LOCK, pymupdf.open(path, filetype="pdf") as document:
+        return _ocr_png(document[page - 1])
+
+
 def _page(
     page: Any, infos: list[dict[str, Any]], repeated: set[str], find_tables: bool, skips: list[figures.Skip]
-) -> tuple[ExtractedText | None, list[ExtractedTable], list[dict[str, Any]]]:
-    """One page, called with MUPDF_LOCK held."""
+) -> tuple[ExtractedText | None, list[ExtractedTable], list[dict[str, Any]], OcrPageCandidate | None]:
+    """One page, called with MUPDF_LOCK held. A scanned page is only rendered and hashed: no
+    tables and no figures, so its pixels are never billed or indexed twice."""
     number = page.number + 1
+    blocks = [block for block in page.get_text("blocks") if block[_BLOCK_TYPE] == _TEXT_BLOCK]
+    if _needs_ocr(page, infos, blocks):
+        image_hash = hashlib.sha256(_ocr_png(page)).hexdigest()
+        return None, [], [], OcrPageCandidate(number, number, image_hash, {"page": number})
     found = page.find_tables().tables if find_tables else []
     boxes = [table.bbox for table in found]
-    blocks = [
-        block
-        for block in page.get_text("blocks")
-        if block[_BLOCK_TYPE] == _TEXT_BLOCK and not _inside(block, boxes)
-    ]
+    blocks = [block for block in blocks if not _inside(block, boxes)]
     tables = []
     for index, table in enumerate(found, start=1):
         rows = [[_squash(cell or "") for cell in row] for row in table.extract()]
@@ -97,7 +124,25 @@ def _page(
     records += figures.vector_figures(page, excluded, skips, dpi=VECTOR_DRAWING_DPI)
     for record in records:
         record.update(page_number=number, caption=_caption(blocks, record["bbox"], CAPTION_CHARS))
-    return (ExtractedText(number, text, {"page": number}) if text else None), tables, records
+    return (ExtractedText(number, text, {"page": number}) if text else None), tables, records, None
+
+
+def _needs_ocr(page: Any, infos: list[dict[str, Any]], blocks: list[Any]) -> bool:
+    """Almost no text layer, yet not blank: a placed image covers most of the page (a scan, maybe
+    with a short selectable footer) or many paths are drawn (outlined text)."""
+    if len(_squash(" ".join(block[_BLOCK_TEXT] for block in blocks))) >= OCR_MIN_PAGE_CHARS:
+        return False
+    rect = page.rect
+    if any(abs(rect & pymupdf.Rect(info["bbox"])) >= OCR_RASTER_COVERAGE * abs(rect) for info in infos):
+        return True
+    return len(page.get_cdrawings()) >= OCR_MIN_DRAWINGS
+
+
+def _ocr_png(page: Any) -> bytes:
+    """The page at OCR_DPI, or smaller when its long edge would pass VISION_MAX_EDGE pixels (the
+    vision copy is cut to that anyway): a huge MediaBox must not allocate gigabytes."""
+    zoom = min(OCR_DPI / 72, VISION_MAX_EDGE / max(page.rect.width, page.rect.height, 1))
+    return page.get_pixmap(matrix=pymupdf.Matrix(zoom, zoom), alpha=False).tobytes("png")
 
 
 def _candidate(record: dict[str, Any], filename: str) -> FigureCandidate:

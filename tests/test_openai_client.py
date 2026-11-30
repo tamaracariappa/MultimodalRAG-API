@@ -85,18 +85,18 @@ def test_embed_sends_1536_float_vectors_and_logs_one_row(settings, store, db):
     assert fake.calls == [
         (
             "embeddings.create",
-            {"model": "text-embedding-3-large", "input": ["alpha", "beta"], "dimensions": 1536, "encoding_format": "float"},
+            {"model": "text-embedding-3-small", "input": ["alpha", "beta"], "dimensions": 1536, "encoding_format": "float"},
         )
     ]
     assert only_row(db) == {
         "environment": "test",
         "operation": "embedding",
-        "model": "text-embedding-3-large",
-        "model_snapshot": "text-embedding-3-large",
+        "model": "text-embedding-3-small",
+        "model_snapshot": "text-embedding-3-small",
         **SUCCESS,
         **tokens(input_tokens=12, total_tokens=12),
         "items": 2,
-        "estimated_cost_usd": 0.00000156,
+        "estimated_cost_usd": 0.00000024,  # 12 tokens x $0.02 per 1M
         "pricing_version": "2026-11-26",
         **ATTRIBUTION,
         "openai_request_id": "req_embedding",

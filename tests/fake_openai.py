@@ -81,7 +81,7 @@ def response_usage(
 def embedding_response(count: int = 1, *, dimensions: int = 1536, prompt_tokens: int = 8) -> CreateEmbeddingResponse:
     response = CreateEmbeddingResponse(
         data=[Embedding(embedding=[0.1] * dimensions, index=index, object="embedding") for index in range(count)],
-        model="text-embedding-3-large",
+        model="text-embedding-3-small",
         object="list",
         usage=EmbeddingUsage(prompt_tokens=prompt_tokens, total_tokens=prompt_tokens),
     )

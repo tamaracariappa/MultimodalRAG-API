@@ -4,7 +4,7 @@ Extractors and renderers take a local Path; document_reader.fetch_to_path is the
 """
 
 import io
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from PIL import Image, ImageOps
 
@@ -40,6 +40,16 @@ class FigureCandidate:
     area: float  # drawn area in pt²; vision priority
 
 
+@dataclass(frozen=True)
+class OcrPageCandidate:
+    """A PDF page without a usable text layer (a scan, or text drawn as outlines)."""
+
+    unit: int
+    page: int  # 1-based, as render_ocr_page takes it
+    image_hash: str  # sha256 of the page rendered for OCR: the transcription cache key
+    locator: dict
+
+
 @dataclass
 class Extraction:
     units: int
@@ -48,6 +58,7 @@ class Extraction:
     figures: list[FigureCandidate]
     skips: list[Skip]  # every dropped figure candidate, with its reason
     warnings: list[str]
+    ocr_pages: list[OcrPageCandidate] = field(default_factory=list)  # transcribed at ingest, not here
 
 
 def prepare_for_vision(data: bytes) -> tuple[bytes, str]:

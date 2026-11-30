@@ -123,6 +123,29 @@ def report_pdf_bytes(intro: str = "Revenue grew in every region this quarter, le
         return document.tobytes()
 
 
+PROSE = "Native text page with plenty of selectable words, well past the fifty character threshold."
+
+
+def scan_page(document: Any, *, square: int = 20, footer: str | None = None) -> None:
+    """A full-page raster as a scanner writes it; `footer` adds a short selectable line."""
+    page = document.new_page()
+    page.insert_image(page.rect, pixmap=checker_pixmap(400, square))
+    if footer:
+        page.insert_text((72, 820), footer, fontsize=8)
+
+
+def prose_page(document: Any, text: str = PROSE) -> None:
+    document.new_page().insert_textbox(pymupdf.Rect(72, 72, 523, 300), text, fontsize=11)
+
+
+def hybrid_pdf_bytes() -> bytes:
+    """Page 1: selectable prose. Page 2: a scan without a text layer."""
+    with pymupdf.open() as document:
+        prose_page(document)
+        scan_page(document)
+        return document.tobytes()
+
+
 def gallery_pdf_bytes() -> bytes:
     """One page, three captioned raster figures with distinct pixels, largest drawn first."""
     with pymupdf.open() as document:

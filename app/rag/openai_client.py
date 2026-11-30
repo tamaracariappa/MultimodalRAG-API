@@ -27,7 +27,7 @@ SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 EMBED_BATCH = 128  # inputs per embeddings request (§5.6)
 # §5.6 caps; they include reasoning tokens.
-MAX_OUTPUT_TOKENS = {"vision_summary": 2000, "crag_grade": 4000, "query_rewrite": 1000, "answer": 6000}
+MAX_OUTPUT_TOKENS = {"vision_summary": 2000, "ocr": 4000, "crag_grade": 4000, "query_rewrite": 1000, "answer": 6000}
 SECRET_RE = re.compile(r"sk-[A-Za-z0-9_*-]{6,}")
 
 # §5.4. Slice 3 keys the figure-summary cache on its sha256 prefix (prompt_sha).
@@ -40,6 +40,15 @@ No preamble, no speculation beyond what is shown.
 
 Text printed around the figure: {caption}"""
 PROMPT_SHA = hashlib.sha256(VISION_PROMPT.encode()).hexdigest()[:8]
+
+# Scanned PDF pages. Its sha256 prefix keys the transcription cache and the config fingerprint.
+OCR_PROMPT = """\
+Transcribe this scanned document page verbatim as Markdown.
+Transcribe all printed text in reading order, keeping headings, paragraphs and lists.
+Convert every table to a clean Markdown table.
+Describe any embedded diagram, photo or stamp briefly, inline, as [Figure: ...].
+No preamble, no summary, no commentary: output only the transcription."""
+OCR_PROMPT_SHA = hashlib.sha256(OCR_PROMPT.encode()).hexdigest()[:8]
 
 
 class Grade(BaseModel):
@@ -69,8 +78,8 @@ class Answer(BaseModel):
 
 
 class AIClient:
-    """The five OpenAI operations of §5.6. The SDK client is private and owns 429/5xx retries and
-    backoff; every public method requires a keyword-only UsageContext."""
+    """The five OpenAI operations of §5.6 plus ocr. The SDK client is private and owns 429/5xx
+    retries and backoff; every public method requires a keyword-only UsageContext."""
 
     def __init__(self, settings: Settings, store: MongoStore, client: Any = None) -> None:
         if client is None and settings.openai_api_key:
@@ -106,26 +115,12 @@ class AIClient:
 
     def summarize_figure(self, image_data_url: str, caption: str, *, ctx: UsageContext) -> str:
         """vision_summary: a searchable description of one figure, sent as a data: URL (§5.4)."""
-        settings = self._settings
-        effort = settings.vision_reasoning_effort
-        content = [
-            {"type": "input_text", "text": VISION_PROMPT.format(caption=caption)},
-            {"type": "input_image", "image_url": image_data_url, "detail": settings.vision_detail},
-        ]
-        response = self._call(
-            "vision_summary",
-            settings.vision_model,
-            lambda: self._client.responses.create(
-                model=settings.vision_model,
-                input=[{"role": "user", "content": content}],
-                store=False,
-                max_output_tokens=MAX_OUTPUT_TOKENS["vision_summary"],
-                **({"reasoning": {"effort": effort}} if effort else {}),
-            ),
-            ctx=ctx,
-            items=1,
-        )
-        return response.output_text.strip()
+        prompt = VISION_PROMPT.format(caption=caption)
+        return self._vision("vision_summary", self._settings.vision_model, prompt, image_data_url, ctx=ctx)
+
+    def ocr_page(self, image_data_url: str, *, ctx: UsageContext) -> str:
+        """ocr: a verbatim Markdown transcription of one scanned page, sent as a data: URL."""
+        return self._vision("ocr", self._settings.ocr_model, OCR_PROMPT, image_data_url, ctx=ctx)
 
     def grade_parents(self, prompt: str, *, ctx: UsageContext, items: int) -> Grades:
         """crag_grade: one batched call scoring `items` evidence blocks (§5.5 step 3)."""
@@ -145,6 +140,30 @@ class AIClient:
         """answer: a cited answer over numbered evidence blocks (§5.5 step 6)."""
         settings = self._settings
         return self._parse("answer", settings.answer_model, settings.answer_reasoning_effort, prompt, Answer, ctx=ctx)
+
+    def _vision(self, operation: str, model: str, prompt: str, image_data_url: str, *, ctx: UsageContext) -> str:
+        """One prompt and one image; VISION_DETAIL and VISION_REASONING_EFFORT apply to both
+        image operations."""
+        settings = self._settings
+        effort = settings.vision_reasoning_effort
+        content = [
+            {"type": "input_text", "text": prompt},
+            {"type": "input_image", "image_url": image_data_url, "detail": settings.vision_detail},
+        ]
+        response = self._call(
+            operation,
+            model,
+            lambda: self._client.responses.create(
+                model=model,
+                input=[{"role": "user", "content": content}],
+                store=False,
+                max_output_tokens=MAX_OUTPUT_TOKENS[operation],
+                **({"reasoning": {"effort": effort}} if effort else {}),
+            ),
+            ctx=ctx,
+            items=1,
+        )
+        return response.output_text.strip()
 
     def _parse(
         self,

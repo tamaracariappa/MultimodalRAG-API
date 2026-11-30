@@ -34,7 +34,7 @@ def usage_summary(
     end: date | None = None,
     project_id: Annotated[str | None, Query(pattern=ID_PATTERN)] = None,
     environment: Literal["dev", "test", "prod"] | None = None,
-    operation: Literal["embedding", "vision_summary", "crag_grade", "query_rewrite", "answer"] | None = None,
+    operation: Literal["embedding", "vision_summary", "ocr", "crag_grade", "query_rewrite", "answer"] | None = None,
     client_tag: Annotated[str | None, Query(pattern=f"^{CLIENT_TAG_RE.pattern}$")] = None,
 ) -> UsageSummary:
     """Inclusive UTC days, by default the last 30 up to today. MongoDB runs one $match and one

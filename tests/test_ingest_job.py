@@ -58,6 +58,7 @@ def test_ingest_publishes_one_complete_version(client, db, fake_openai, upload_d
         "chunks": 5,
         "by_type": {"text": 2, "table": 1, "figure": 2},
         "figures": {"candidates": 3, "skipped": 1, "summarized": 2, "cached": 0, "pending": 0, "failed": 0},
+        "ocr": {"detected": 0, "transcribed": 0, "cached": 0, "skipped_cap": 0, "failed": 0},
     }
     assert polled["usage"]["calls"] == 3
     assert set(polled["usage"]["by_operation"]) == {"embedding", "vision_summary"}

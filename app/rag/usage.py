@@ -58,6 +58,7 @@ DEFAULT_PRICES = {
     "gpt-6.1-terra": Price(input=1.00, cached_input=0.05, cache_write_30m=1.25, cache_write_12h=2.50, output=5.00),
     "gpt-6-luna": Price(input=0.10, cached_input=0.01, cache_write_30m=0.125, cache_write_12h=0.25, output=0.50),
     "text-embedding-3-large": Price(input=0.13, cached_input=0, output=0),
+    "text-embedding-3-small": Price(input=0.02, cached_input=0, output=0),
 }
 _PRICE_OVERRIDES = TypeAdapter(dict[str, Price])
 

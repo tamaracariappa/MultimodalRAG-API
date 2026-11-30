@@ -43,11 +43,12 @@ class Settings(BaseSettings):
     openai_api_key: str = Field("", repr=False)
     openai_timeout_s: float = Field(120, gt=0)
     openai_max_retries: int = Field(3, ge=0)
-    embedding_model: str = "text-embedding-3-large"
+    embedding_model: str = "text-embedding-3-small"
     embedding_dimensions: int = 1536
     vision_model: str = "gpt-6.1-terra"
     vision_detail: Literal["low", "high", "auto", "original"] = "high"
     vision_reasoning_effort: ReasoningEffort | None = None
+    ocr_model: str = ""  # scanned-page transcription; empty means VISION_MODEL
     crag_model: str = "gpt-6-luna"
     crag_reasoning_effort: ReasoningEffort = "low"
     answer_model: str = "gpt-6-luna"
@@ -56,6 +57,7 @@ class Settings(BaseSettings):
     openai_pricing_version: str = "2026-11-26"
     usage_fallback_path: Path = Path("logs/usage_fallback.jsonl")
     max_vision_calls_per_ingest: int = Field(100, ge=1)
+    max_ocr_pages_per_ingest: int = Field(50, ge=1)
     vision_concurrency: int = Field(4, ge=1)
     ingest_workers: int = Field(2, ge=1)
     pdf_find_tables: bool = True
@@ -67,6 +69,10 @@ class Settings(BaseSettings):
     max_pdf_pages: int = Field(1000, ge=1)
     max_ooxml_uncompressed_mb: int = Field(500, ge=1)
     job_ttl_days: int = Field(30, ge=1)
+
+    # Partner plugin (app/rag/partner_pipeline.py, app/storage/partner_store.py).
+    s3_allowed_hosts: str = ""  # comma-separated HTTPS hosts or host suffixes; empty refuses every URL
+    partner_use_tenant_db: bool = False  # False: every partner collection stays in MONGODB_DB
 
     @property
     def prices(self) -> dict[str, Price]:
@@ -97,7 +103,8 @@ class Settings(BaseSettings):
     def _check_openai(self) -> "Settings":
         if self.app_env == "prod" and not self.openai_api_key:
             raise ValueError("OPENAI_API_KEY is required when APP_ENV=prod")
-        configured = {self.embedding_model, self.vision_model, self.crag_model, self.answer_model}
+        self.ocr_model = self.ocr_model or self.vision_model
+        configured = {self.embedding_model, self.vision_model, self.ocr_model, self.crag_model, self.answer_model}
         missing = sorted(configured - self.prices.keys())
         if missing:
             raise ValueError(f"no price for model(s) {', '.join(missing)}; add them to OPENAI_PRICING_JSON")
@@ -106,13 +113,12 @@ class Settings(BaseSettings):
 
 def config_fingerprint(settings: Settings) -> str:
     """16 hex chars over everything that shapes stored rows (Appendix B); a change re-ingests
-    unchanged files. Grading/answer settings and MAX_VISION_CALLS_PER_INGEST are left out on purpose."""
+    unchanged files. Grading/answer settings and the per-ingest vision and OCR caps are left out on purpose."""
     # Imported here: these modules import app.config themselves.
-    from app.extractors import figures
+    from app.extractors import figures, pdf
     from app.extractors.base import VISION_MAX_EDGE
-    from app.extractors.pdf import VECTOR_DRAWING_DPI
     from app.rag import chunking
-    from app.rag.openai_client import PROMPT_SHA
+    from app.rag.openai_client import OCR_PROMPT_SHA, PROMPT_SHA
 
     payload = {
         "extractor_version": EXTRACTOR_VERSION,
@@ -128,11 +134,19 @@ def config_fingerprint(settings: Settings) -> str:
             "separators": chunking.SEPARATORS,
         },
         "pdf_find_tables": settings.pdf_find_tables,
-        "vector_drawing_dpi": VECTOR_DRAWING_DPI,
+        "vector_drawing_dpi": pdf.VECTOR_DRAWING_DPI,
         "figures": figures.SETTINGS,
         "vision_model": settings.vision_model,
         "vision_detail": settings.vision_detail,
         "prompt_sha": PROMPT_SHA,
         "vision_max_edge": VISION_MAX_EDGE,
+        "ocr": {
+            "model": settings.ocr_model,
+            "dpi": pdf.OCR_DPI,
+            "min_page_chars": pdf.OCR_MIN_PAGE_CHARS,
+            "raster_coverage": pdf.OCR_RASTER_COVERAGE,
+            "min_drawings": pdf.OCR_MIN_DRAWINGS,
+            "prompt_sha": OCR_PROMPT_SHA,
+        },
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True).encode()).hexdigest()[:16]
