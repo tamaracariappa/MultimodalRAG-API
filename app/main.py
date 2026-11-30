@@ -1,16 +1,16 @@
 """Application factory, middleware and error handlers.
 
-Run (always one process): .venv\\Scripts\\python -m uvicorn app.main:create_app --factory --port 8000
+Run: .venv\\Scripts\\python -m uvicorn app.main:create_app --factory --port 8000
 A factory keeps imports side-effect free: importing this module never reads .env.
 """
 
 import logging
 import re
 import uuid
-from collections.abc import AsyncIterator
-from concurrent.futures import Executor, ThreadPoolExecutor
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from http import HTTPStatus
+from typing import Any
 
 import certifi
 from fastapi import FastAPI, Request
@@ -23,10 +23,9 @@ from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from app import __version__
-from app.api import documents, figures, health, usage
+from app.api import documents, health, usage
 from app.config import Settings
 from app.errors import AppError, error_response
-from app.rag.ingest import JobRunner
 from app.rag.openai_client import AIClient
 from app.storage.mongo_store import MongoStore
 
@@ -61,9 +60,9 @@ class RequestIdMiddleware:
 
 
 class BodySizeGuard:
-    """PLAN.md §5.1 step 0: refuse oversized bodies before multipart parsing, without buffering.
+    """PLAN.md §5.1 step 0: refuse oversized bodies (400) before multipart parsing, without buffering.
 
-    The ingest route allows MAX_UPLOAD_MB + 1 MiB (multipart overhead); every other route 1 MiB.
+    The upload route allows MAX_UPLOAD_MB + 1 MiB (multipart overhead); every other route 1 MiB.
     """
 
     def __init__(self, app: ASGIApp, upload_limit: int) -> None:
@@ -77,7 +76,7 @@ class BodySizeGuard:
         limit = self.upload_limit if scope["path"] == INGEST_PATH else MIB
         declared = Headers(scope=scope).get("content-length", "")
         if declared.isdecimal() and int(declared) > limit:
-            response = error_response(scope["state"]["request_id"], 413, "request_too_large", TOO_LARGE)
+            response = error_response(scope["state"]["request_id"], 400, "request_too_large", TOO_LARGE)
             await response(scope, receive, send)
             return
         received = 0
@@ -87,7 +86,7 @@ class BodySizeGuard:
             message = await receive()
             received += len(message.get("body", b""))
             if received > limit:  # no Content-Length (chunked): count and abort past the limit
-                raise AppError(413, "request_too_large", TOO_LARGE)
+                raise AppError(400, "request_too_large", TOO_LARGE)
             return message
 
         await self.app(scope, receive_limited, send)
@@ -106,6 +105,7 @@ async def _on_http_error(request: Request, exc: HTTPException) -> JSONResponse:
 
 
 async def _on_validation_error(request: Request, exc: RequestValidationError) -> JSONResponse:
+    """Invalid fields, query parameters or bodies are 400, never FastAPI's default 422."""
     details = [
         {
             "field": ".".join(map(str, error["loc"][1:])) or str(error["loc"][0]),
@@ -114,18 +114,12 @@ async def _on_validation_error(request: Request, exc: RequestValidationError) ->
         }
         for error in exc.errors()
     ]
-    return error_response(_request_id(request), 422, "validation_error", "The request is invalid.", details)
+    return error_response(_request_id(request), 400, "validation_error", "The request is invalid.", details)
 
 
 async def _on_database_down(request: Request, exc: ConnectionFailure) -> JSONResponse:
     logger.error("MongoDB unavailable (request_id=%s): %s", _request_id(request), type(exc).__name__)
-    return error_response(
-        _request_id(request),
-        503,
-        "database_unavailable",
-        "The database is unavailable; retry shortly.",
-        headers={"Retry-After": "5"},
-    )
+    return error_response(_request_id(request), 500, "database_unavailable", "The database is unavailable; retry shortly.")
 
 
 async def _on_unexpected_error(request: Request, exc: Exception) -> JSONResponse:
@@ -139,10 +133,9 @@ def create_app(
     *,
     mongo_client: MongoClient | None = None,
     openai_client: object | None = None,
-    executor: Executor | None = None,
 ) -> FastAPI:
     """Build the service. Uvicorn calls it without arguments (settings from .env); tests inject
-    the settings, mongomock, a fake OpenAI client and an executor that runs jobs inline."""
+    the settings, mongomock and a fake OpenAI client."""
     settings = settings or Settings()
     logging.basicConfig(
         level=settings.log_level.upper(),
@@ -160,30 +153,20 @@ def create_app(
                 appname="multimodal-rag-api",
                 tz_aware=True,
             )
-        # A1: a bounded pool of ingest workers, owned here; PyMuPDF work inside it is serialised
-        # by MUPDF_LOCK (one process, §7 Q6).
-        pool = executor or ThreadPoolExecutor(max_workers=settings.ingest_workers, thread_name_prefix="ingest")
         try:
             store = MongoStore(client[settings.mongodb_db])
             store.ping()  # fail fast: the service is useless without its database
-            store.ensure_indexes(settings.job_ttl_days)
+            store.ensure_indexes()
+            app.state.mongo = client
             app.state.store = store
             app.state.ai_client = AIClient(settings, store, openai_client)
-            app.state.vector_index = store.vector_index_state(
-                settings.vector_index_name, settings.embedding_dimensions
-            )
-            app.state.jobs = JobRunner(settings, store, app.state.ai_client, pool)
-            app.state.jobs.recover()  # §3.8 F: before the first request
             yield
         finally:
-            if executor is None:
-                # Running jobs finish; jobs still waiting stay queued in MongoDB for the next start.
-                pool.shutdown(cancel_futures=True)
             if mongo_client is None:
                 client.close()
 
     app = FastAPI(
-        title="Multimodal RAG API",
+        title="Multimodal Extraction & Embedding API",
         version=__version__,
         lifespan=lifespan,
         docs_url="/docs" if settings.enable_docs else None,
@@ -191,8 +174,7 @@ def create_app(
         openapi_url="/openapi.json" if settings.enable_docs else None,
     )
     app.state.settings = settings
-    app.state.figure_cache = figures.FigureCache(settings.figure_cache_items)
-    # The last middleware added runs first: the request id exists before the guard can answer 413.
+    # The last middleware added runs first: the request id exists before the guard can answer 400.
     app.add_middleware(BodySizeGuard, upload_limit=(settings.max_upload_mb + 1) * MIB)
     app.add_middleware(RequestIdMiddleware)
     app.add_exception_handler(HTTPException, _on_http_error)
@@ -201,6 +183,19 @@ def create_app(
     app.add_exception_handler(Exception, _on_unexpected_error)
     app.include_router(health.router)
     app.include_router(documents.router)
-    app.include_router(figures.router)
     app.include_router(usage.router)
+    app.openapi = _without_422(app.openapi)
     return app
+
+
+def _without_422(generate: Callable[[], dict[str, Any]]) -> Callable[[], dict[str, Any]]:
+    """FastAPI documents a 422 on every route with parameters; this API answers 400 instead."""
+
+    def openapi() -> dict[str, Any]:
+        schema = generate()  # FastAPI caches it, so the edit below happens once
+        for operations in schema["paths"].values():
+            for operation in operations.values():
+                operation.get("responses", {}).pop("422", None)
+        return schema
+
+    return openapi

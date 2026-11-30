@@ -10,9 +10,6 @@ import openai
 from openai.types import CreateEmbeddingResponse, Embedding
 from openai.types.create_embedding_response import Usage as EmbeddingUsage
 from openai.types.responses import (
-    ParsedResponse,
-    ParsedResponseOutputMessage,
-    ParsedResponseOutputText,
     Response,
     ResponseOutputMessage,
     ResponseOutputRefusal,
@@ -27,7 +24,6 @@ from openai.types.responses.response_usage import (
 )
 
 RESPONSES_URL = "https://api.openai.com/v1/responses"
-SNAPSHOT = "gpt-6-luna-2026-10-14"
 VISION_SNAPSHOT = "gpt-6.1-terra-2026-09-30"
 
 
@@ -39,10 +35,7 @@ class FakeOpenAI:
         self.results = list(results)
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.embeddings = SimpleNamespace(create=partial(self._handle, "embeddings.create"))
-        self.responses = SimpleNamespace(
-            create=partial(self._handle, "responses.create"),
-            parse=partial(self._handle, "responses.parse"),
-        )
+        self.responses = SimpleNamespace(create=partial(self._handle, "responses.create"))
 
     def _handle(self, endpoint: str, **kwargs: Any) -> Any:
         self.calls.append((endpoint, kwargs))
@@ -94,30 +87,15 @@ def embed_inputs(**request: Any) -> CreateEmbeddingResponse:
     return embedding_response(len(request["input"]))
 
 
-def parsed_response(
-    parsed: Any = None,
+def text_response(
+    text: str = "A bar chart of revenue by year.",
     *,
     refusal: str | None = None,
     status: str = "completed",
     reason: str | None = None,
     usage: ResponseUsage | None = None,
-) -> ParsedResponse:
-    """What responses.parse returns; parsed=None models a parse that produced nothing."""
-    part = (
-        ResponseOutputRefusal(type="refusal", refusal=refusal)
-        if refusal
-        else ParsedResponseOutputText.model_construct(type="output_text", text="{}", annotations=[], parsed=parsed)
-    )
-    message = ParsedResponseOutputMessage.model_construct(
-        id="msg_1", type="message", role="assistant", status="completed", content=[part]
-    )
-    return _response(ParsedResponse, message, SNAPSHOT, status, reason, usage)
-
-
-def text_response(
-    text: str = "A bar chart of revenue by year.", *, refusal: str | None = None, usage: ResponseUsage | None = None
 ) -> Response:
-    """What responses.create returns for the vision call."""
+    """What responses.create returns for a vision or OCR call."""
     part = (
         ResponseOutputRefusal(type="refusal", refusal=refusal)
         if refusal
@@ -126,7 +104,7 @@ def text_response(
     message = ResponseOutputMessage.model_construct(
         id="msg_1", type="message", role="assistant", status="completed", content=[part]
     )
-    return _response(Response, message, VISION_SNAPSHOT, "completed", None, usage)
+    return _response(Response, message, VISION_SNAPSHOT, status, reason, usage)
 
 
 def _response(

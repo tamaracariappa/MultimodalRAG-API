@@ -1,18 +1,17 @@
-"""Opt-in live ingest (PLAN.md Slice 3, a few cents): a generated 3-page PDF with a table, a raster
-figure and a vector figure goes through the real app, OpenAI and Atlas into a throwaway project,
-is checked collection by collection, then deleted.
+"""Opt-in live ingest (a few cents): a generated 3-page PDF with a table, a raster figure and a
+vector figure goes through the real app, OpenAI and Atlas into MONGODB_DB (never a tenant
+database), is checked row by row, then deleted together with its throwaway documents row.
 
 Run (PowerShell): $env:RUN_LIVE = "1"; .venv\\Scripts\\python -m pytest -m live tests/live/test_live_ingest.py
 Ledger rows and figure_summaries are kept on purpose: audit records and a shared cache.
 """
 
 import os
-import time
-import uuid
 
 import numpy as np
 import pymupdf
 import pytest
+from bson import ObjectId
 from fastapi.testclient import TestClient
 
 from app.config import Settings
@@ -59,36 +58,30 @@ def three_page_pdf(seed: int) -> bytes:
         return document.tobytes()
 
 
-def test_live_ingest_writes_every_collection_then_deletes(tmp_path):
-    settings = Settings(app_env="test", upload_dir=tmp_path / "uploads")  # the real .env, as test traffic
-    project_id, source_id = f"livetest-{uuid.uuid4().hex[:8]}", f"live-{uuid.uuid4().hex[:8]}"
+def test_live_ingest_writes_rows_then_deletes_them(tmp_path):
+    # The real .env, as test traffic, pinned to MONGODB_DB whatever PARTNER_USE_TENANT_DB says.
+    settings = Settings(app_env="test", upload_dir=tmp_path / "uploads", partner_use_tenant_db=False)
+    document_id = ObjectId()
     headers = {"X-API-Key": settings.ingest_api_keys[0], "X-Client-Tag": "pytest-live"}
     with TestClient(create_app(settings)) as client:
-        response = client.post(
-            "/api/v1/documents/ingest",
-            headers=headers,
-            data={"project_id": project_id, "source_id": source_id},
-            files={"file": ("live.pdf", three_page_pdf(uuid.uuid4().int % 2**32))},
-        )
-        assert response.status_code == 202, response.text
-        job_id = response.json()["job_id"]
+        data = client.app.state.mongo[settings.mongodb_db]
+        data.documents.insert_one({"_id": document_id, "name": "live ingest test", "isDeleted": False})
         try:
-            deadline = time.monotonic() + 300
-            while (job := client.get(f"/api/v1/jobs/{job_id}", headers=headers).json())["status"] in ("queued", "running"):
-                assert time.monotonic() < deadline, job
-                time.sleep(2)
-            assert job["status"] == "succeeded", job
-            assert job["counts"]["figures"]["summarized"] >= 2
-
-            store = client.app.state.store
-            parents = list(store.parents.find({"source_id": source_id}))
-            assert {parent["ingest_id"] for parent in parents} == {job_id}
-            assert {parent["content_type"] for parent in parents} == {"text", "table", "figure"}
-            assert store.chunks.count_documents({"source_id": source_id, "ingest_id": job_id}) == job["counts"]["chunks"]
-            keys = [parent["summary_key"] for parent in parents if parent["content_type"] == "figure"]
-            assert store.summaries.count_documents({"_id": {"$in": keys}}) == len(keys)
-            rows = list(store.usage.find({"job_id": job_id}))
-            assert {"embedding", "vision_summary"} <= {row["operation"] for row in rows}
-            assert all(row["status"] == "success" and row["project_id"] == project_id for row in rows)
+            response = client.post(
+                "/api/v1/documents/ingest",
+                headers=headers,
+                data={"document_id": str(document_id)},
+                files={"file": ("live.pdf", three_page_pdf(int(document_id.binary.hex(), 16) % 2**32))},
+            )
+            assert response.status_code == 201, response.text
+            body = response.json()
+            assert body["counts"]["figures"]["summarized"] >= 2
+            rows = list(data.document_vector_embeddings.find({"documentId": str(document_id)}))
+            assert len(rows) == body["chunks_created"]
+            assert all(len(row["chunkEmbedding"]) == settings.embedding_dimensions for row in rows)
+            assert data.documents.find_one({"_id": document_id})["embeddingStatus"] == "done"
+            usage = list(client.app.state.store.usage.find({"source_id": str(document_id)}))
+            assert {"embedding", "vision_summary"} <= {row["operation"] for row in usage}
         finally:
-            assert client.delete(f"/api/v1/documents/{source_id}", headers=headers).status_code == 200
+            assert client.delete(f"/api/v1/documents/{document_id}", headers=headers).status_code == 200
+            data.documents.delete_one({"_id": document_id})

@@ -1,5 +1,5 @@
 """Scanned-page OCR: per-page detection in the PDF extractor, AIClient.ocr_page, and OCR inside
-ingest jobs (cache, cap, failure). Offline: FakeOpenAI answers every call."""
+an ingest (cache, cap, failure). Offline: FakeOpenAI answers every call."""
 
 import hashlib
 import io
@@ -10,13 +10,13 @@ import pytest
 from PIL import Image
 from pydantic import ValidationError
 
-from app.config import config_fingerprint
 from app.extractors import figures, pdf
-from app.rag import ingest as ingest_module
+from app.rag import vision
 from app.rag.openai_client import OCR_PROMPT, OCR_PROMPT_SHA, AIClient
 from app.rag.usage import UsageContext
 from app.storage.mongo_store import MongoStore
 from factories import (
+    DOC_ID,
     INGEST_HEADERS,
     PROSE,
     checker_pixmap,
@@ -24,6 +24,7 @@ from factories import (
     make_settings,
     prose_page,
     scan_page,
+    seed_document,
 )
 from fake_openai import FakeOpenAI, embed_inputs, status_error, text_response
 
@@ -176,7 +177,7 @@ def test_ocr_model_falls_back_to_the_vision_model_and_must_be_priced(tmp_path, d
     assert make_settings(tmp_path).ocr_model == "gpt-6.1-terra"
     assert make_settings(tmp_path, vision_model="gpt-6-luna").ocr_model == "gpt-6-luna"
     luna = make_settings(tmp_path, ocr_model="gpt-6-luna", usage_fallback_path=tmp_path / "usage.jsonl")
-    assert config_fingerprint(luna) != config_fingerprint(make_settings(tmp_path))
+    assert vision.ocr_key("pixels", "gpt-6-luna") != vision.ocr_key("pixels", "gpt-6.1-terra")
     fake = FakeOpenAI(text_response("Words."))
     AIClient(luna, MongoStore(db), fake).ocr_page("data:image/png;base64,AAAA", ctx=UsageContext())
     assert fake.calls[0][1]["model"] == db.api_usage.find_one()["model"] == "gpt-6-luna"
@@ -187,76 +188,71 @@ def test_ocr_model_falls_back_to_the_vision_model_and_must_be_priced(tmp_path, d
 # --- ingest ---
 
 
-def ingest(client, content=HYBRID, **fields):
-    return client.post(
+def ingest(client, mongo, content=HYBRID, **fields):
+    if not mongo.TAMARA_TEST.documents.count_documents({}):
+        seed_document(mongo)
+    response = client.post(
         "/api/v1/documents/ingest",
         headers=INGEST_HEADERS,
-        data={"project_id": "demo", "source_id": "doc-scan", **fields},
+        data={"document_id": DOC_ID, **fields},
         files={"file": ("scan.pdf", content)},
     )
-
-
-def job_of(db, response):
-    return db.jobs.find_one({"_id": response.json()["job_id"]})
+    assert response.status_code == 201, response.text
+    return response.json()
 
 
 def ocr_calls(fake_openai):
     return [kwargs for endpoint, kwargs in fake_openai.calls if endpoint == "responses.create"]
 
 
-def test_a_scanned_page_is_transcribed_cached_and_indexed_as_text(client, db, fake_openai):
+def chunks(db):
+    return [row["chunkData"] for row in db.document_vector_embeddings.find().sort("chunkNumber", 1)]
+
+
+def test_a_scanned_page_is_transcribed_cached_and_indexed_as_text(client, mongo, db, fake_openai):
     fake_openai.results = [text_response(TRANSCRIPT), embed_inputs]
-    job = job_of(db, ingest(client))
-    assert job["status"] == "succeeded"
-    assert job["counts"]["ocr"] == {**NO_OCR, "detected": 1, "transcribed": 1}
-    assert job["counts"]["by_type"] == {"text": 2, "table": 0, "figure": 0}
+    body = ingest(client, mongo)
+    assert body["counts"]["ocr"] == {**NO_OCR, "detected": 1, "transcribed": 1}
+    assert body["counts"]["by_type"] == {"text": 2, "table": 0, "figure": 0}
     [call] = ocr_calls(fake_openai)
     assert call["input"][0]["content"][0]["text"] == OCR_PROMPT
     assert call["input"][0]["content"][1]["image_url"].startswith("data:image/png;base64,")
 
-    parent = db.parents.find_one({"locator.ocr": True})
-    assert (parent["content_type"], parent["locator"]) == ("text", {"page": 2, "ocr": True})
-    assert parent["text"] == f"scan.pdf | page 2\n{TRANSCRIPT}"
-    assert db.chunks.find_one({"parent_id": parent["_id"]})["content_type"] == "text"
+    assert chunks(db)[1] == f"scan.pdf | page 2\n{TRANSCRIPT}"
     [row] = db.api_usage.find({"operation": "ocr"})
-    assert row["job_id"] == job["_id"]
+    assert (row["project_id"], row["source_id"]) == ("TAMARA", DOC_ID)
     [cached] = db.figure_summaries.find()
-    assert cached["_id"] == ingest_module.ocr_key(cached["image_hash"], "gpt-6.1-terra")
+    assert cached["_id"] == "TAMARA:" + vision.ocr_key(cached["image_hash"], "gpt-6.1-terra")
     assert (cached["kind"], cached["prompt_sha"], cached["summary"]) == ("ocr", OCR_PROMPT_SHA, TRANSCRIPT)
     summary = client.get("/api/v1/usage/summary", params={"operation": "ocr"}, headers=INGEST_HEADERS).json()
     assert summary["totals"]["calls"] == 1
 
     # A forced re-ingest reads the transcription from the cache: no OCR call, $0.
     fake_openai.results = [embed_inputs]
-    again = job_of(db, ingest(client, force="true"))
+    again = ingest(client, mongo, force="true")
     assert again["counts"]["ocr"] == {**NO_OCR, "detected": 1, "cached": 1}
     assert len(ocr_calls(fake_openai)) == 1
     assert db.api_usage.count_documents({"operation": "ocr"}) == 1
-    assert db.parents.find_one({"locator.ocr": True, "ingest_id": again["_id"]})["text"].endswith(TRANSCRIPT)
+    assert chunks(db)[1].endswith(TRANSCRIPT)
 
 
-def test_the_ocr_cap_transcribes_pages_in_order_once_per_image_and_warns(make_client, db, fake_openai):
+def test_the_ocr_cap_transcribes_pages_in_order_once_per_image_and_warns(make_client, mongo, db, fake_openai):
     client = make_client(max_ocr_pages_per_ingest=1)
     fake_openai.results = [text_response("Pattern twenty."), embed_inputs]
     content = build(scan_page, lambda document: scan_page(document, square=10), scan_page)
-    job = job_of(db, ingest(client, content))
-    assert job["status"] == "succeeded"
+    body = ingest(client, mongo, content)
     # pages 1 and 3 share their pixels (one call); page 2 is past the cap
-    assert job["counts"]["ocr"] == {**NO_OCR, "detected": 3, "transcribed": 2, "skipped_cap": 1}
+    assert body["counts"]["ocr"] == {**NO_OCR, "detected": 3, "transcribed": 2, "skipped_cap": 1}
     assert len(ocr_calls(fake_openai)) == 1
-    assert sorted(parent["locator"]["page"] for parent in db.parents.find()) == [1, 3]
-    assert db.sources.find_one({"_id": "doc-scan"})["warnings"] == [
-        "1 scanned page(s) were not transcribed: the OCR cap is 1 pages per ingest."
-    ]
+    assert [chunk.split("\n")[0] for chunk in chunks(db)] == ["scan.pdf | page 1", "scan.pdf | page 3"]
+    assert body["warnings"] == ["1 scanned page(s) were not transcribed: the OCR cap is 1 pages per ingest."]
 
 
-def test_a_failed_transcription_warns_and_the_job_still_succeeds(client, db, fake_openai):
+def test_a_failed_transcription_warns_and_the_ingest_still_succeeds(client, mongo, db, fake_openai):
     fake_openai.results = [status_error(openai.InternalServerError, 500, "Server error."), embed_inputs]
-    job = job_of(db, ingest(client))
-    assert job["status"] == "succeeded"
-    assert job["counts"]["ocr"] == {**NO_OCR, "detected": 1, "failed": 1}
-    assert db.sources.find_one({"_id": "doc-scan"})["warnings"] == [
-        "Scanned page 2 could not be transcribed (UpstreamUnavailableError); it is not indexed."
-    ]
-    assert db.parents.count_documents({"locator.ocr": True}) == db.figure_summaries.count_documents({}) == 0
+    body = ingest(client, mongo)
+    assert body["counts"]["ocr"] == {**NO_OCR, "detected": 1, "failed": 1}
+    assert body["warnings"] == ["Scanned page 2 could not be transcribed (UpstreamUnavailableError); it is not indexed."]
+    assert [chunk.split("\n")[0] for chunk in chunks(db)] == ["scan.pdf | page 1"]
+    assert db.figure_summaries.count_documents({}) == 0
     assert [row["status"] for row in db.api_usage.find({"operation": "ocr"})] == ["error"]

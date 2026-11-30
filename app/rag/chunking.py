@@ -1,36 +1,16 @@
-"""Parent-child chunking (PLAN.md §5.3). Parents are what the answer model reads and cites; children
-are the embedding units, each a window of its parent. Both start with a context header line such
-as `report.pdf | page 7`, so no embedding input is ever empty.
+"""Text helpers behind the flat partner chunks (app/rag/partner_pipeline.py): cleaning, the context
+header line such as `report.pdf | page 7`, separator-aware windows and Markdown table rows.
 """
 
-from __future__ import annotations
-
 import re
-from dataclasses import dataclass
-from typing import TYPE_CHECKING
 
-if TYPE_CHECKING:  # annotations only: the extractors import CAPTION_CHARS from this module
-    from app.extractors.base import ExtractedTable, ExtractedText, FigureCandidate
-
-# Fingerprinted (Appendix B): changing one re-ingests every document.
-CHILD_CHARS = 1500  # ≈ 375 tokens: the embedding unit
-CHILD_OVERLAP = 200  # prose only, cut on whitespace
-PARENT_MAX_CHARS = 6000  # ≈ 1,500 tokens: the unit the answer model reads and cites
-FIGURE_MAX_CHARS = 4000  # figure parents (§3.0)
 CAPTION_CHARS = 400  # text the extractors take before/after a figure and before a table
 HEADER_MAX_CHARS = 200
 SEPARATORS = ("\n\n", "\n", ". ", " ")  # coarsest first; a hard cut is the last resort
+LOCATOR_KEYS = ("page", "slide", "sheet", "section", "table")  # the first one present names the unit
 
 _CONTROL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f]")  # control characters other than \t and \n
 _SPACES = re.compile(r"[^\S\n]+")  # whitespace runs other than line breaks
-
-
-@dataclass(frozen=True)
-class Parent:
-    content_type: str  # text | table | figure
-    locator: dict
-    text: str  # header line + body
-    children: list[str]  # embedding inputs: header line + one window of the body
 
 
 def clean(text: str) -> str:
@@ -40,8 +20,13 @@ def clean(text: str) -> str:
 
 
 def locator_label(locator: dict) -> str:
-    """How a citation names the unit: `page 7`, or `image` for a standalone image."""
-    return "image" if locator.get("image") else f"page {locator['page']}"
+    """How a chunk names its unit: `page 7`, `slide 3`, `sheet Revenue`, `section 2`, `table 1`,
+    `image 4` (an embedded picture) or `image` (a standalone image file)."""
+    for key in LOCATOR_KEYS:
+        if key in locator:
+            return f"{key} {locator[key]}"
+    image = locator.get("image", True)
+    return "image" if image is True else f"image {image}"
 
 
 def header(filename: str, locator: dict, heading_path: tuple[str, ...] = ()) -> str:
@@ -65,45 +50,6 @@ def split_text(text: str, size: int, overlap: int = 0) -> list[str]:
         length += len(piece)
     windows.append("".join(current))  # _pieces always yields at least one piece
     return [window.strip() for window in windows if window.strip()]
-
-
-def text_parents(filename: str, item: ExtractedText) -> list[Parent]:
-    """One parent per unit; a unit past PARENT_MAX_CHARS becomes consecutive numbered parts."""
-    line = header(filename, item.locator, item.heading_path)
-    bodies = split_text(clean(item.text), PARENT_MAX_CHARS - len(line) - 1)
-    return [
-        _parent("text", _part(item.locator, number, len(bodies)), line, body, split_text(body, CHILD_CHARS, CHILD_OVERLAP))
-        for number, body in enumerate(bodies, start=1)
-    ]
-
-
-def table_parents(filename: str, table: ExtractedTable) -> list[Parent]:
-    """Markdown after the lead-in, first row as header. Rows are never split: every parent and
-    child repeats the lead-in and the header row instead of overlapping."""
-    line = header(filename, table.locator)
-    head = "\n".join(filter(None, (clean(table.lead_in), _row(table.header), "|" + "---|" * len(table.header))))
-    rows = [_row(row) for row in table.rows]
-    batches = _batches(rows, len(line) + 1 + len(head), PARENT_MAX_CHARS)
-    return [
-        _parent(
-            "table",
-            _part(table.locator, number, len(batches)),
-            line,
-            "\n".join([head, *batch]),
-            ["\n".join([head, *child]) for child in _batches(batch, len(head), CHILD_CHARS)],
-        )
-        for number, batch in enumerate(batches, start=1)
-    ]
-
-
-def figure_parent(filename: str, figure: FigureCandidate, summary: str) -> Parent:
-    """The vision summary (empty while pending or failed), then the caption, which is kept whole
-    and is never empty: a figure is always findable."""
-    line = header(filename, figure.locator)
-    caption = "Caption: " + (clean(figure.caption) or f"figure on {locator_label(figure.locator)} of {filename}")
-    room = FIGURE_MAX_CHARS - len(line) - 1 - len(caption) - 2
-    body = "\n\n".join(filter(None, (clean(summary)[: max(room, 0)].strip(), caption)))
-    return _parent("figure", figure.locator, line, body, split_text(body, CHILD_CHARS, CHILD_OVERLAP))
 
 
 def _pieces(text: str, size: int, separators: tuple[str, ...]) -> list[str]:
@@ -137,11 +83,3 @@ def _batches(rows: list[str], fixed: int, limit: int) -> list[list[str]]:
 def _row(cells: list[str]) -> str:
     """One Markdown row: each cell on one line, `|` escaped."""
     return "| " + " | ".join(" ".join(_CONTROL.sub(" ", cell).split()).replace("|", "\\|") for cell in cells) + " |"
-
-
-def _part(locator: dict, number: int, total: int) -> dict:
-    return locator | {"part": number} if total > 1 else locator
-
-
-def _parent(content_type: str, locator: dict, line: str, body: str, windows: list[str]) -> Parent:
-    return Parent(content_type, locator, f"{line}\n{body}", [f"{line}\n{window}" for window in windows])

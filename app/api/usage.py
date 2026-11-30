@@ -5,7 +5,7 @@ from typing import Annotated, Literal
 
 from fastapi import APIRouter, Depends, Query
 
-from app.api.deps import CLIENT_TAG_RE, StoreDep, require_any_key
+from app.api.deps import CLIENT_TAG_RE, StoreDep, require_ingest_key
 from app.errors import AppError
 from app.rag.usage import rollup
 from app.schemas import ID_PATTERN, ErrorResponse, UsageSummary
@@ -13,8 +13,8 @@ from app.schemas import ID_PATTERN, ErrorResponse, UsageSummary
 router = APIRouter(
     prefix="/api/v1",
     tags=["usage"],
-    dependencies=[Depends(require_any_key())],
-    responses={status: {"model": ErrorResponse} for status in (401, 403, 422, 503)},
+    dependencies=[Depends(require_ingest_key)],
+    responses={status: {"model": ErrorResponse} for status in (400, 401, 500)},
 )
 
 DEFAULT_DAYS = 30
@@ -22,9 +22,9 @@ MAX_SPAN_DAYS = 366
 
 
 def _invalid(field: str, message: str) -> AppError:
-    """A 422 shaped like FastAPI's own validation errors."""
+    """A 400 shaped like FastAPI's own validation errors."""
     details = [{"field": field, "message": message, "type": "value_error"}]
-    return AppError(422, "validation_error", "The request is invalid.", details=details)
+    return AppError(400, "validation_error", "The request is invalid.", details=details)
 
 
 @router.get("/usage/summary")
@@ -32,9 +32,9 @@ def usage_summary(
     store: StoreDep,
     start: date | None = None,
     end: date | None = None,
-    project_id: Annotated[str | None, Query(pattern=ID_PATTERN)] = None,
+    project_id: Annotated[str | None, Query(pattern=ID_PATTERN, description="A tenant id.")] = None,
     environment: Literal["dev", "test", "prod"] | None = None,
-    operation: Literal["embedding", "vision_summary", "ocr", "crag_grade", "query_rewrite", "answer"] | None = None,
+    operation: Literal["embedding", "vision_summary", "ocr"] | None = None,
     client_tag: Annotated[str | None, Query(pattern=f"^{CLIENT_TAG_RE.pattern}$")] = None,
 ) -> UsageSummary:
     """Inclusive UTC days, by default the last 30 up to today. MongoDB runs one $match and one

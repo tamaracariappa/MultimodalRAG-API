@@ -1,34 +1,32 @@
-"""AIClient (PLAN.md Slice 2): request shapes, exactly one ledger row per call, error mapping and
-the JSONL fallback. FakeOpenAI answers every call; nothing leaves the machine."""
+"""AIClient: request shapes, exactly one ledger row per call, error mapping (500) and the JSONL
+fallback. FakeOpenAI answers every call; nothing leaves the machine."""
 
 import logging
 
 import openai
 import pytest
 from bson import json_util
-from pydantic import ValidationError
 from pymongo.errors import ServerSelectionTimeoutError
 
 from app.errors import UpstreamUnavailableError
-from app.rag.openai_client import VISION_PROMPT, AIClient, Answer, Grade, Grades, Rewrite
-from app.rag.usage import UsageContext
-from app.storage.mongo_store import USAGE_TOKEN_FIELDS, MongoStore
+from app.rag.openai_client import VISION_PROMPT, AIClient
+from app.rag.usage import USAGE_TOKEN_FIELDS, UsageContext
+from app.storage.mongo_store import MongoStore
 from factories import make_settings
 from fake_openai import (
-    SNAPSHOT,
     VISION_SNAPSHOT,
     FakeOpenAI,
     embedding_response,
-    parsed_response,
     response_usage,
     status_error,
     text_response,
     timeout_error,
 )
 
-ATTRIBUTION = {"project_id": "demo", "source_id": "doc-1", "request_id": "b7e04c1f", "job_id": "9b2d4e6f", "client_tag": "pytest"}
+ATTRIBUTION = {"project_id": "acme", "source_id": "doc-1", "request_id": "b7e04c1f", "job_id": "9b2d4e6f", "client_tag": "pytest"}
 SUCCESS = {"status": "success", "error_type": None, "http_status": None, "error_message": None}
 WORKED_EXAMPLE = {"input_tokens": 7421, "cached_input_tokens": 1024, "output_tokens": 1630, "reasoning_tokens": 1102, "total_tokens": 9051}
+WORKED_EXAMPLE_COST = 0.0145982  # gpt-6.1-terra: 6,397 x 1.00 + 1,024 x 0.05 + 1,630 x 5.00 per 1M
 
 
 @pytest.fixture
@@ -166,52 +164,6 @@ def test_summarize_figure_request_and_row(make, store, db, effort, reasoning):
     }
 
 
-GRADES = Grades(grades=[Grade(ref="P1", score=3, reason="Names the figure.")])
-ANSWER = Answer(answer="Revenue grew 12% [1].", cited=[1], abstained=False)
-PARSE_CASES = [
-    ("grade_parents", {"items": 5}, "crag_grade", Grades, GRADES, "low", 4000, 5),
-    ("rewrite_query", {}, "query_rewrite", Rewrite, Rewrite(query="annual revenue growth 2025"), "low", 1000, 1),
-    ("generate_answer", {}, "answer", Answer, ANSWER, "medium", 6000, 1),
-]
-
-
-@pytest.mark.parametrize(
-    ("method", "extra", "operation", "schema", "parsed", "effort", "max_output_tokens", "items"),
-    PARSE_CASES,
-    ids=[case[2] for case in PARSE_CASES],
-)
-def test_structured_calls_request_shape_and_row(
-    settings, store, db, method, extra, operation, schema, parsed, effort, max_output_tokens, items
-):
-    ai, fake = build(settings, store, parsed_response(parsed))
-    ctx = UsageContext(**ATTRIBUTION)
-
-    assert getattr(ai, method)("PROMPT", ctx=ctx, **extra) == parsed
-
-    request = {
-        "model": "gpt-6-luna",
-        "input": "PROMPT",
-        "text_format": schema,
-        "reasoning": {"effort": effort},
-        "store": False,
-        "max_output_tokens": max_output_tokens,
-    }
-    assert fake.calls == [("responses.parse", request)]
-    assert only_row(db) == {
-        "environment": "test",
-        "operation": operation,
-        "model": "gpt-6-luna",
-        "model_snapshot": SNAPSHOT,
-        **SUCCESS,
-        **tokens(**WORKED_EXAMPLE),
-        "items": items,
-        "estimated_cost_usd": 0.00146494,  # the §3.6 worked example
-        "pricing_version": "2026-11-26",
-        **ATTRIBUTION,
-        "openai_request_id": "req_response",
-    }
-
-
 # --- failures ---
 
 
@@ -224,14 +176,14 @@ def test_structured_calls_request_shape_and_row(
     ],
     ids=["rate-limit", "authentication", "timeout"],
 )
-def test_sdk_errors_log_zero_tokens_and_raise_503(settings, store, db, error, error_type, http_status, message, openai_request_id):
+def test_sdk_errors_log_zero_tokens_and_raise_500(settings, store, db, error, error_type, http_status, message, openai_request_id):
     ai, _ = build(settings, store, error)
 
     with pytest.raises(UpstreamUnavailableError) as raised:
-        ai.grade_parents("PROMPT", ctx=UsageContext(), items=2)
+        ai.ocr_page("data:image/png;base64,AA", ctx=UsageContext())
 
-    assert raised.value.__cause__ is error  # the original SDK exception travels with the 503
-    assert (raised.value.status_code, raised.value.code, raised.value.headers) == (503, "upstream_unavailable", {"Retry-After": "10"})
+    assert raised.value.__cause__ is error  # the original SDK exception travels with the 500
+    assert (raised.value.status_code, raised.value.code, raised.value.headers) == (500, "upstream_unavailable", None)
     row = only_row(db)
     assert (row["status"], row["error_type"], row["http_status"]) == ("error", error_type, http_status)
     assert (row["error_message"], row["openai_request_id"]) == (message, openai_request_id)
@@ -243,7 +195,7 @@ def test_error_messages_are_redacted_flattened_and_capped(settings, store, db):
     noisy = "Incorrect API key provided: sk-proj-abc123********wxyz.\n" + "detail " * 100
     ai, _ = build(settings, store, status_error(openai.AuthenticationError, 401, noisy))
     with pytest.raises(UpstreamUnavailableError):
-        ai.rewrite_query("PROMPT", ctx=UsageContext())
+        ai.summarize_figure("data:image/png;base64,AA", "", ctx=UsageContext())
     message = only_row(db)["error_message"]
     assert message.startswith("Incorrect API key provided: sk-[redacted]. detail detail")
     assert len(message) == 300 and "\n" not in message
@@ -252,48 +204,24 @@ def test_error_messages_are_redacted_flattened_and_capped(settings, store, db):
 @pytest.mark.parametrize(
     ("result", "error_type"),
     [
-        (parsed_response(status="incomplete", reason="max_output_tokens"), "incomplete:max_output_tokens"),
-        (parsed_response(status="failed"), "failed"),
-        (parsed_response(refusal="I can't help with that."), "refusal"),
-        (parsed_response(None), "parse_error"),
+        (text_response(status="incomplete", reason="max_output_tokens"), "incomplete:max_output_tokens"),
+        (text_response(status="failed"), "failed"),
+        (text_response("  "), "parse_error"),
+        (text_response(refusal="No."), "refusal"),
     ],
-    ids=["incomplete", "failed", "refusal", "no-parse"],
-)
-def test_unusable_structured_responses_are_billed_errors(settings, store, db, result, error_type):
-    ai, _ = build(settings, store, result)
-    with pytest.raises(UpstreamUnavailableError):
-        ai.generate_answer("PROMPT", ctx=UsageContext())
-    row = only_row(db)
-    # The real usage is logged: these calls were billed.
-    assert (row["status"], row["error_type"]) == ("error", error_type)
-    assert ({name: row[name] for name in USAGE_TOKEN_FIELDS}, row["estimated_cost_usd"]) == (tokens(**WORKED_EXAMPLE), 0.00146494)
-
-
-@pytest.mark.parametrize(
-    ("result", "error_type"),
-    [(text_response("  "), "parse_error"), (text_response(refusal="No."), "refusal")],
-    ids=["empty-text", "refusal"],
+    ids=["incomplete", "failed", "empty-text", "refusal"],
 )
 def test_unusable_vision_responses_are_billed_errors(settings, store, db, result, error_type):
     ai, _ = build(settings, store, result)
     with pytest.raises(UpstreamUnavailableError):
         ai.summarize_figure("data:image/png;base64,AA", "", ctx=UsageContext())
     row = only_row(db)
-    assert (row["error_type"], row["output_tokens"]) == (error_type, 1630)
-
-
-def test_a_structured_output_the_sdk_cannot_parse_is_a_parse_error(settings, store, db):
-    with pytest.raises(ValidationError) as invalid:
-        Answer.model_validate_json('{"answer": "cut off by max_output_tok')
-    ai, _ = build(settings, store, invalid.value)
-
-    with pytest.raises(UpstreamUnavailableError) as raised:
-        ai.generate_answer("PROMPT", ctx=UsageContext())
-
-    assert raised.value.__cause__ is invalid.value
-    row = only_row(db)
-    assert (row["error_type"], row["total_tokens"]) == ("parse_error", 0)
-    assert "cut off" not in row["error_message"]  # model output never reaches the ledger
+    # The real usage is logged: these calls were billed.
+    assert (row["status"], row["error_type"]) == ("error", error_type)
+    assert ({name: row[name] for name in USAGE_TOKEN_FIELDS}, row["estimated_cost_usd"]) == (
+        tokens(**WORKED_EXAMPLE),
+        WORKED_EXAMPLE_COST,
+    )
 
 
 # --- ledger outages ---
@@ -301,20 +229,20 @@ def test_a_structured_output_the_sdk_cannot_parse_is_a_parse_error(settings, sto
 
 def test_a_ledger_outage_appends_the_row_to_jsonl_and_returns_the_paid_result(settings, store, monkeypatch, caplog):
     monkeypatch.setattr(store, "insert_usage", refuse_insert)
-    ai, _ = build(settings, store, parsed_response(Rewrite(query="q")))
+    ai, _ = build(settings, store, text_response("A diagram."))
     ctx = UsageContext(request_id="r1")
 
     with caplog.at_level(logging.ERROR, logger="app.rag.usage"):
-        assert ai.rewrite_query("PROMPT", ctx=ctx) == Rewrite(query="q")
+        assert ai.summarize_figure("data:image/png;base64,AA", "", ctx=ctx) == "A diagram."
 
     [line] = settings.usage_fallback_path.read_text(encoding="utf-8").splitlines()
     saved = json_util.loads(line)
     assert saved["_id"] == ctx.records[0]["_id"]  # replaying with mongoimport cannot double-count
     assert (saved["operation"], saved["request_id"], saved["input_tokens"], saved["estimated_cost_usd"]) == (
-        "query_rewrite",
+        "vision_summary",
         "r1",
         7421,
-        0.00146494,
+        WORKED_EXAMPLE_COST,
     )
     assert "api_usage insert failed (ServerSelectionTimeoutError)" in caplog.text
 
@@ -349,19 +277,17 @@ def test_an_unwritable_fallback_file_is_logged_not_raised(make, store, monkeypat
     [
         lambda ai, ctx: ai.embed(["x"], ctx=ctx),
         lambda ai, ctx: ai.summarize_figure("data:image/png;base64,AA", "", ctx=ctx),
-        lambda ai, ctx: ai.grade_parents("PROMPT", ctx=ctx, items=1),
-        lambda ai, ctx: ai.rewrite_query("PROMPT", ctx=ctx),
-        lambda ai, ctx: ai.generate_answer("PROMPT", ctx=ctx),
+        lambda ai, ctx: ai.ocr_page("data:image/png;base64,AA", ctx=ctx),
     ],
-    ids=["embed", "summarize_figure", "grade_parents", "rewrite_query", "generate_answer"],
+    ids=["embed", "summarize_figure", "ocr_page"],
 )
-def test_without_a_key_every_call_answers_503_before_any_network(settings, store, db, call):
+def test_without_a_key_every_call_fails_with_500_before_any_network(settings, store, db, call):
     ai = AIClient(settings, store)  # TEST_VALUES: openai_api_key=""
 
     with pytest.raises(UpstreamUnavailableError) as raised:
         call(ai, UsageContext())
 
-    assert (raised.value.status_code, raised.value.headers) == (503, {"Retry-After": "10"})
+    assert (raised.value.status_code, raised.value.headers) == (500, None)
     assert db.api_usage.count_documents({}) == 0  # nothing was sent, so nothing was billed
 
 
@@ -371,7 +297,7 @@ def test_a_key_builds_one_sdk_client_with_explicit_retries_and_timeout(make, sto
     assert (ai._client.max_retries, ai._client.timeout) == (3, 120)
 
 
-def test_the_app_wires_the_ai_client_and_renders_upstream_errors_as_503(make_client, fake_openai, db):
+def test_the_app_wires_the_ai_client_and_renders_upstream_errors_as_500(make_client, fake_openai, db):
     client = make_client()
     fake_openai.results.append(embedding_response())
     client.app.state.ai_client.embed(["x"], ctx=UsageContext(client_tag="wiring"))
@@ -382,6 +308,5 @@ def test_the_app_wires_the_ai_client_and_renders_upstream_errors_as_503(make_cli
 
     client.app.add_api_route("/upstream-probe", upstream_down)
     response = client.get("/upstream-probe")
-    assert response.status_code == 503
-    assert response.headers["Retry-After"] == "10"
-    assert response.json()["error"]["code"] == "upstream_unavailable"
+    assert (response.status_code, response.json()["error"]["code"]) == (500, "upstream_unavailable")
+    assert "Retry-After" not in response.headers

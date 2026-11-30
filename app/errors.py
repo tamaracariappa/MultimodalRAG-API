@@ -1,4 +1,9 @@
-"""The API error type, shared domain errors and the JSON error envelope (PLAN.md §4.1)."""
+"""The API error type and the uniform JSON error envelope.
+
+Status contract: 400 for anything wrong with the input (fields, file, URL, empty extraction),
+404 for an unknown document, 409 for a document that already has embeddings or is processing,
+500 for every processing or upstream failure (OpenAI, MongoDB, ClamAV, a file server's 5xx).
+"""
 
 from typing import Any
 
@@ -28,34 +33,10 @@ class AppError(HTTPException):
 
 
 class UpstreamUnavailableError(AppError):
-    """OpenAI failed after SDK retries, returned unusable output, or has no key configured (§4.1).
-
-    Being an AppError, it is rendered by the shared HTTPException handler as the 503 envelope.
-    """
+    """OpenAI failed after SDK retries, returned unusable output, or has no key configured."""
 
     def __init__(self) -> None:
-        super().__init__(
-            503,
-            "upstream_unavailable",
-            "The AI service is unavailable; retry shortly.",
-            headers={"Retry-After": "10"},
-        )
-
-
-def source_not_found(source_id: str) -> AppError:
-    return AppError(404, "source_not_found", f"Source '{source_id}' was not found.")
-
-
-def source_busy(source_id: str) -> AppError:
-    return AppError(409, "source_busy", f"Source '{source_id}' is busy with another operation; retry later.")
-
-
-def source_project_mismatch(source_id: str) -> AppError:
-    return AppError(
-        409,
-        "source_project_mismatch",
-        f"Source '{source_id}' belongs to another project; a source_id is never reassigned.",
-    )
+        super().__init__(500, "upstream_unavailable", "The AI service is unavailable; retry shortly.")
 
 
 def error_response(

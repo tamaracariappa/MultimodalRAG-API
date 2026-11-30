@@ -13,30 +13,51 @@ import numpy as np
 import openpyxl
 import pptx
 import pymupdf
+from bson import ObjectId
+from openpyxl.drawing.image import Image as SheetImage
 from PIL import Image
+from pptx.util import Inches
 
 from app.config import Settings
 
 INGEST_KEY = "ingest-test-key-0123456789abcdef0123"
-QUERY_KEY = "query-test-key-0123456789abcdef01234"
 INGEST_HEADERS = {"X-API-Key": INGEST_KEY}
-QUERY_HEADERS = {"X-API-Key": QUERY_KEY}
 TEST_DB = "TAMARA_TEST"
+DOC_ID = "6650f0c2e4b0a1b2c3d4e5f6"
+OTHER_DOC_ID = "6650f0c2e4b0a1b2c3d4e5f7"
+S3_HOST = "s3.amazonaws.com"
 
 TEST_VALUES: dict[str, Any] = {
     "app_env": "test",
     "ingest_api_keys": INGEST_KEY,
-    "query_api_keys": QUERY_KEY,
     "mongodb_uri": "mongodb://offline.invalid:27017",
     "mongodb_db": TEST_DB,
     "openai_api_key": "",  # never a real key, even if the shell exports one: tests inject FakeOpenAI
     "vision_concurrency": 1,  # a deterministic vision call order; mongomock is not thread-safe either
+    "clamav_host": "",  # never a real scanner, even if the shell exports one
 }
 
 
 def make_settings(upload_dir: Path, **overrides: Any) -> Settings:
     """Settings that never read .env."""
     return Settings(_env_file=None, **{**TEST_VALUES, "upload_dir": upload_dir, **overrides})
+
+
+def seed_document(mongo: Any, document_id: str = DOC_ID, *, db: str = TEST_DB, **fields: Any) -> None:
+    """A partner `documents` row, as the partner's backend creates it before queueing the file."""
+    mongo[db]["documents"].insert_one({"_id": ObjectId(document_id), "name": "test document", "isDeleted": False, **fields})
+
+
+def document_status(mongo: Any, document_id: str = DOC_ID, *, db: str = TEST_DB) -> dict[str, Any]:
+    """The three fields this service writes on a partner document."""
+    doc = mongo[db]["documents"].find_one({"_id": ObjectId(document_id)})
+    return {name: doc[name] for name in ("embeddingStatus", "documentParsedStatus", "embeddingSkipReason") if name in doc}
+
+
+def temp_files(upload_dir: Path) -> list[Path]:
+    """Whatever an ingest left under <upload_dir>/.tmp/: always nothing."""
+    tmp = upload_dir / ".tmp"
+    return list(tmp.iterdir()) if tmp.exists() else []
 
 
 OLE2_BYTES = bytes.fromhex("D0CF11E0A1B11AE1") + bytes(504)
@@ -185,11 +206,98 @@ def exif_jpeg_bytes(size: tuple[int, int] = (80, 40), orientation: int = 6) -> b
 
 
 def zip_bytes(entries: dict[str, bytes]) -> bytes:
+    """A zip with exactly these member names (ZipInfo keeps `..`, `/` and `\\` as given)."""
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
         for name, data in entries.items():
-            archive.writestr(name, data)
+            info = zipfile.ZipInfo("placeholder")
+            info.filename = name
+            info.compress_type = zipfile.ZIP_DEFLATED
+            archive.writestr(info, data)
     return buffer.getvalue()
+
+
+def ooxml_variant(data: bytes, **parts: bytes) -> bytes:
+    """A copy of an Office package with parts added or replaced: name=bytes, `__` for `/`."""
+    with zipfile.ZipFile(io.BytesIO(data)) as source:
+        entries = {name: source.read(name) for name in source.namelist()}
+    return zip_bytes(entries | {name.replace("__", "/"): value for name, value in parts.items()})
+
+
+def pdf_with_open_action(action: str, *, link: bool = False) -> bytes:
+    """A one-page PDF whose catalog /OpenAction is `action` (PAGE stands for the page's xref)."""
+    with pymupdf.open() as document:
+        page = document.new_page()
+        page.insert_text((72, 72), "A page with an action.")
+        if link:
+            page.insert_link({"kind": pymupdf.LINK_URI, "from": pymupdf.Rect(72, 60, 200, 80), "uri": "https://example.com"})
+        document.xref_set_key(document.pdf_catalog(), "OpenAction", action.replace("PAGE", str(page.xref)))
+        return document.tobytes()
+
+
+def checker_png(side: int = 200, square: int = 20) -> bytes:
+    """A gray checkerboard PNG: passes every noise rule."""
+    array = (np.indices((side, side)).sum(axis=0) // square % 2 * 255).astype(np.uint8)
+    buffer = io.BytesIO()
+    Image.fromarray(array).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def flat_png(size: tuple[int, int] = (100, 100), color: str = "white") -> bytes:
+    buffer = io.BytesIO()
+    Image.new("RGB", size, color).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def deck_pptx_bytes() -> bytes:
+    """Slide 1: title, text box, notes, a table and the same picture twice. Slides 2-4: one logo
+    each, the same pixels on three slides (boilerplate). Slide 5: a too-small picture."""
+    presentation = pptx.Presentation()
+    slide = presentation.slides.add_slide(presentation.slide_layouts[5])
+    slide.shapes.title.text = "Revenue overview"
+    slide.shapes.add_textbox(Inches(1), Inches(2), Inches(4), Inches(1)).text_frame.text = "Revenue grew in Europe."
+    table = slide.shapes.add_table(2, 2, Inches(1), Inches(3), Inches(4), Inches(1)).table
+    for (row, column), text in {(0, 0): "Region", (0, 1): "Q1", (1, 0): "EU", (1, 1): "1.2"}.items():
+        table.cell(row, column).text = text
+    group = slide.shapes.add_group_shape()
+    for left in (5, 6):
+        group.shapes.add_picture(io.BytesIO(checker_png()), Inches(left), Inches(1))
+    slide.notes_slide.notes_text_frame.text = "Mention the EU."
+    for _ in range(3):
+        presentation.slides.add_slide(presentation.slide_layouts[6]).shapes.add_picture(io.BytesIO(checker_png(square=10)), 0, 0)
+    presentation.slides.add_slide(presentation.slide_layouts[6]).shapes.add_picture(io.BytesIO(flat_png((10, 10), "black")), 0, 0)
+    return _saved(presentation)
+
+
+def book_xlsx_bytes() -> bytes:
+    """Sheet Revenue: a table with an empty row and an empty trailing column; sheet Empty; one
+    picture under xl/media/."""
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Revenue"
+    for row in (["Region", "Q1", None], [None, None, None], ["EU", 1.2, None], ["US", 2, None]):
+        sheet.append(row)
+    sheet.add_image(SheetImage(io.BytesIO(checker_png())), "E2")
+    workbook.create_sheet("Empty")
+    return _saved(workbook)
+
+
+def letter_docx_bytes() -> bytes:
+    """A preamble, section "Results" with a table under its lead-in, subsection "Details" with a
+    captioned picture and a too-small one."""
+    document = docx.Document()
+    document.add_paragraph("Preamble text.")
+    document.add_heading("Results", 1)
+    document.add_paragraph("Revenue grew.")
+    document.add_paragraph("Table 1: Revenue by region")
+    table = document.add_table(rows=2, cols=2)
+    for (row, column), text in {(0, 0): "Region", (0, 1): "Q1", (1, 0): "EU", (1, 1): "1.2"}.items():
+        table.cell(row, column).text = text
+    document.add_heading("Details", 2)
+    document.add_picture(io.BytesIO(checker_png()))
+    document.add_paragraph("Figure 1: Checker pattern")
+    document.add_picture(io.BytesIO(flat_png((10, 10), "black")))
+    return _saved(document)
 
 
 def multipart_body(fields: dict[str, str], filename: str, content: bytes) -> tuple[bytes, dict[str, str]]:

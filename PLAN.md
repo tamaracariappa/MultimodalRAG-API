@@ -1,5 +1,10 @@
 # PLAN — Multimodal RAG API (FastAPI · MongoDB Atlas · OpenAI)
 
+> **Historical design document.** The service is now the extraction and embedding plugin
+> described in README.md: the query, retrieval, CRAG, answer and figure-serving parts below were
+> removed, and ingest writes the partner's `document_vector_embeddings` instead of
+> `sources`/`parents`/`chunks`. Section references in code comments still point here.
+
 | | |
 |---|---|
 | Status | **Approved — Ready for Slice 1** (signed off 2026-11-26; decisions in §7). No application code exists yet. |

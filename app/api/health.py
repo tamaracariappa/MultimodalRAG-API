@@ -1,34 +1,23 @@
-"""Health probe (no auth, PLAN.md §4.2)."""
+"""Health probe (no auth): MongoDB ping only."""
 
 import pymongo
-from fastapi import APIRouter, Request, Response
+from fastapi import APIRouter
 from pymongo.errors import PyMongoError
 
 from app import __version__
 from app.api.deps import SettingsDep, StoreDep
-from app.schemas import HealthResponse
+from app.errors import AppError
+from app.schemas import ErrorResponse, HealthResponse
 
-router = APIRouter(tags=["health"])
+router = APIRouter(tags=["health"], responses={500: {"model": ErrorResponse}})
 
 
 @router.get("/health")
-def health(request: Request, response: Response, store: StoreDep, settings: SettingsDep) -> HealthResponse:
-    """200 when MongoDB answers a ping within 2 s and vector_index is READY or unknown, else 503."""
+def health(store: StoreDep, settings: SettingsDep) -> HealthResponse:
+    """200 when MongoDB answers a ping within 2 s; otherwise the 500 error envelope."""
     try:
         with pymongo.timeout(2):
             store.ping()
-        mongo = "ok"
-    except PyMongoError:
-        mongo = "error"
-    vector_index = request.app.state.vector_index  # checked once at startup
-    healthy = mongo == "ok" and vector_index in ("READY", "unknown")
-    if not healthy:
-        response.status_code = 503
-        response.headers["Retry-After"] = "5"
-    return HealthResponse(
-        status="ok" if healthy else "degraded",
-        mongo=mongo,
-        vector_index=vector_index,
-        environment=settings.app_env,
-        version=__version__,
-    )
+    except PyMongoError as exc:
+        raise AppError(500, "database_unavailable", "The database is unavailable.") from exc
+    return HealthResponse(status="ok", mongo="ok", environment=settings.app_env, version=__version__)

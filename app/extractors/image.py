@@ -1,8 +1,8 @@
 """Standalone PNG, JPEG and WebP uploads (PLAN.md §5.3): the whole file is one figure.
 
 No noise filters, since the upload was deliberate. EXIF rotation, transparency and downscaling
-are applied in memory when the image is summarised or served (base.prepare_for_vision,
-base.encode_webp); the stored file is never modified.
+are applied in memory when the image is summarised (base.prepare_for_vision); the file itself is
+never modified.
 """
 
 import hashlib

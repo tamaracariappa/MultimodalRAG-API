@@ -1,13 +1,16 @@
-"""Extraction plugin for the partner's embedding queue: one file in, flat chunks out, as rows of
-the partner's `document_vector_embeddings` collection.
+"""The extraction and embedding plugin: one file in, flat chunks out, as rows of the partner's
+`document_vector_embeddings` collection.
 
-It reuses the extractors, scanned-page OCR and figure summaries of the ingest pipeline but never
-touches `parents`, `sources` or any other collection: the caller owns persistence
-(app/storage/partner_store.py) and passes a figure_summaries cache if it wants one.
+ingest_document is the single ingest path behind both HTTP ingest routes (app/api/documents.py)
+and the BullMQ worker (app/worker.py). extract_partner_chunks and embed_partner_chunks never
+touch MongoDB themselves: PartnerTenantStore (app/storage/partner_store.py) owns persistence and
+is also the tenant's figure_summaries cache.
 """
 
 import json
+import logging
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -16,12 +19,17 @@ from typing import Any
 from bson import ObjectId
 
 from app.config import Settings
+from app.errors import AppError
 from app.extractors import EXTRACT
 from app.extractors.base import ExtractedTable, ExtractedText, FigureCandidate
 from app.rag import chunking
-from app.rag.ingest import Described, figure_counts, figure_skips, summarize_figures, transcribe_pages
 from app.rag.openai_client import AIClient
-from app.rag.usage import UsageContext
+from app.rag.usage import UsageContext, usage_block
+from app.rag.vision import Described, figure_counts, figure_skips, summarize_figures, transcribe_pages
+from app.storage.partner_store import PartnerTenantStore, is_permanent_skip
+from app.validation.uploads import ValidatedUpload
+
+logger = logging.getLogger(__name__)
 
 # Flat retrieval has no parents to widen a hit, so each chunk carries more context than a child.
 PARTNER_PROSE_CHARS = 2000  # header line included
@@ -45,6 +53,81 @@ class PartnerExtractionResult:
     counts: dict[str, Any]
     skips: dict[str, Any]
     warnings: list[str]
+
+
+@dataclass(frozen=True)
+class IngestSummary:
+    """What one ingest wrote and spent: the HTTP 201 body and the BullMQ job's return value."""
+
+    document_id: str
+    tenant_id: str
+    chunks_created: int
+    counts: dict[str, Any]
+    skips: dict[str, Any]
+    warnings: list[str]
+    usage: dict[str, Any]
+
+
+def tenant_store(mongo_client: Any, tenant_id: str, settings: Settings) -> PartnerTenantStore:
+    """The tenant's partner collections: inside MONGODB_DB unless PARTNER_USE_TENANT_DB is true."""
+    return PartnerTenantStore(
+        mongo_client, tenant_id, db_name=settings.mongodb_db, use_tenant_db=settings.partner_use_tenant_db
+    )
+
+
+def ingest_document(
+    load: Callable[[], ValidatedUpload],
+    *,
+    document_id: str,
+    store: PartnerTenantStore,
+    ai: AIClient,
+    settings: Settings,
+    ctx: UsageContext,
+    max_vision_calls: int | None = None,
+) -> IngestSummary:
+    """Load the file (`load` validates an upload or downloads and validates a URL), extract it,
+    transcribe scanned pages and summarise figures (cached per tenant), embed the chunks and
+    replace the document's rows. The document is marked processing first, then done (the
+    commit), skipped (a 4xx: the file or URL is refused, or nothing could be extracted) or failed
+    (anything else: retryable). The validated temp file is always removed."""
+    store.read_document(document_id)  # 400 invalid id, 404 missing or deleted: nothing is marked
+    store.mark_processing(document_id)
+    try:
+        upload = load()
+        try:
+            result = extract_partner_chunks(
+                upload.path,
+                upload.filename,
+                upload.file_type,
+                settings=settings,
+                ai=ai,
+                ctx=ctx,
+                cache_store=store,
+                max_vision_calls=max_vision_calls,
+            )
+        finally:
+            upload.path.unlink(missing_ok=True)
+        if not result.chunks:
+            raise AppError(400, "empty_extraction", "No text, table or figure could be extracted from the file.")
+        docs = embed_partner_chunks(result.chunks, document_id=document_id, ai=ai, ctx=ctx)
+        store.commit_embeddings(document_id, docs)
+    except Exception as exc:
+        _record_failure(store, document_id, exc)
+        raise
+    usage = usage_block(ctx.records)
+    return IngestSummary(document_id, store.tenant_id, len(docs), result.counts, result.skips, result.warnings, usage)
+
+
+def _record_failure(store: PartnerTenantStore, document_id: str, exc: Exception) -> None:
+    """Mark the document skipped (permanent) or failed (retryable). A database that is down as
+    well must not hide the original error, so this logs and never raises."""
+    try:
+        if is_permanent_skip(exc):
+            store.mark_skipped(document_id, exc.code)
+        else:
+            store.mark_failed(document_id)
+    except Exception:
+        logger.exception("Could not record the failure of document %s", document_id)
 
 
 def extract_partner_chunks(

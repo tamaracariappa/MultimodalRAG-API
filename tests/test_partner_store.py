@@ -1,6 +1,6 @@
 """PartnerTenantStore: database routing (TAMARA unless opted in), the three-field contract on
-`documents`, the commit guard and its transaction fallback, skipped vs failed, and the
-tenant-namespaced figure cache. mongomock throughout."""
+`documents`, the HTTP claim (404/409), deletes, the commit guard and its transaction fallback,
+skipped vs failed, and the tenant-namespaced figure cache. mongomock throughout."""
 
 from datetime import UTC, datetime
 
@@ -75,21 +75,19 @@ class SessionClient:
 
 def test_by_default_every_collection_stays_in_tamara(mongo):
     store = PartnerTenantStore(mongo, "TOAST")
-    assert {c.database.name for c in (store.documents, store.embeddings, store.summaries, store.usage)} == {"TAMARA"}
+    assert {c.database.name for c in (store.documents, store.embeddings, store.summaries)} == {"TAMARA"}
     store.documents.insert_one(dict(PARTNER_DOC))
     store.commit_embeddings(DOC_ID, [row(0)])
     store.cache_summary("key", {"summary": "A diagram."})
-    store.insert_usage({"operation": "ocr"})
     assert mongo.list_database_names() == ["TAMARA"]  # never a TOAST database
 
 
-def test_tenant_databases_are_opt_in_and_api_usage_stays_in_ops(mongo):
-    store = PartnerTenantStore(mongo, "TOAST", db_name="TAMARA", ops_db_name="TAMARA", use_tenant_db=True)
-    names = [c.database.name for c in (store.documents, store.embeddings, store.summaries, store.usage)]
-    assert names == ["TOAST", "TOAST", "TOAST", "TAMARA"]
+def test_tenant_databases_are_opt_in(mongo):
+    store = PartnerTenantStore(mongo, "TOAST", db_name="TAMARA", use_tenant_db=True)
+    assert [c.database.name for c in (store.documents, store.embeddings, store.summaries)] == ["TOAST"] * 3
 
 
-@pytest.mark.parametrize("tenant_id", ["", "a" * 65, "two words", "x/y", "tenant\n", None])
+@pytest.mark.parametrize("tenant_id", ["", "a" * 64, "two words", "x/y", "tenant\n", None])
 def test_tenant_ids_are_validated(mongo, tenant_id):
     with pytest.raises(ValueError, match="tenant_id"):
         PartnerTenantStore(mongo, tenant_id)
@@ -203,15 +201,73 @@ def test_any_other_transaction_error_propagates(mongo):
     [
         (AppError(404, "document_not_found", "Gone."), True),
         (AppError(400, "url_not_allowed", "Refused."), True),
-        (AppError(413, "file_too_large", "Too big."), True),
-        (AppError(415, "unsupported_file_type", "No."), True),
+        (AppError(400, "malicious_file", "No."), True),
+        (AppError(409, "document_processing", "Busy."), True),
         (UpstreamUnavailableError(), False),
-        (AppError(502, "fetch_failed", "Retry."), False),
+        (AppError(500, "fetch_failed", "Retry."), False),
+        (AppError(500, "malware_scan_failed", "Retry."), False),
         (RuntimeError("boom"), False),
     ],
 )
 def test_permanent_rejections_are_skipped_and_the_rest_retried(exc, permanent):
     assert is_permanent_skip(exc) is permanent
+
+
+# --- the HTTP claim, counts and deletes ---
+
+
+def test_claim_marks_an_idle_document_processing(mongo):
+    store = PartnerTenantStore(mongo, "acme")
+    store.documents.insert_one({**PARTNER_DOC, "embeddingStatus": "skipped", "embeddingSkipReason": "corrupt_file"})
+    store.claim(DOC_ID, force=False)
+    assert status(store) == {"embeddingStatus": "processing"}
+
+
+@pytest.mark.parametrize(
+    ("existing", "rows", "force", "status_code", "code"),
+    [
+        ({"embeddingStatus": "done"}, 1, False, 409, "document_exists"),
+        ({"embeddingStatus": "processing"}, 0, True, 409, "document_processing"),
+        ({"embeddingStatus": "processing"}, 1, False, 409, "document_exists"),
+        (None, 1, False, 404, "document_not_found"),
+        ({"isDeleted": True}, 0, True, 404, "document_not_found"),
+    ],
+    ids=["has-rows", "processing-even-forced", "rows-and-processing", "missing-with-stale-rows", "deleted"],
+)
+def test_claim_refuses_with_404_or_409(mongo, existing, rows, force, status_code, code):
+    store = PartnerTenantStore(mongo, "acme")
+    if existing is not None:
+        store.documents.insert_one({**PARTNER_DOC, **existing})
+    store.embeddings.insert_many([row(n) for n in range(rows)] or [row(0, OTHER_ID)])
+    with pytest.raises(AppError) as caught:
+        store.claim(DOC_ID, force=force)
+    assert (caught.value.status_code, caught.value.code) == (status_code, code)
+
+
+def test_force_claims_a_document_that_already_has_rows(mongo):
+    store = PartnerTenantStore(mongo, "acme")
+    store.documents.insert_one({**PARTNER_DOC, "embeddingStatus": "done"})
+    store.embeddings.insert_one(row(0))
+    store.claim(DOC_ID, force=True)
+    assert status(store)["embeddingStatus"] == "processing"
+    assert store.count_embeddings(DOC_ID) == 1  # the rows stay until the new commit replaces them
+
+
+def test_delete_removes_only_this_documents_rows_even_without_a_document(mongo):
+    store = PartnerTenantStore(mongo, "acme")
+    store.embeddings.insert_many([row(0), row(1), row(0, OTHER_ID)])
+    assert store.delete_embeddings(DOC_ID) == 2
+    assert (store.count_embeddings(DOC_ID), store.count_embeddings(OTHER_ID)) == (0, 1)
+
+
+def test_delete_waits_for_a_processing_document(mongo):
+    store = PartnerTenantStore(mongo, "acme")
+    store.documents.insert_one({**PARTNER_DOC, "embeddingStatus": "processing"})
+    store.embeddings.insert_one(row(0))
+    with pytest.raises(AppError) as caught:
+        store.delete_embeddings(DOC_ID)
+    assert (caught.value.status_code, caught.value.code) == (409, "document_processing")
+    assert store.count_embeddings(DOC_ID) == 1
 
 
 # --- figure_summaries ---

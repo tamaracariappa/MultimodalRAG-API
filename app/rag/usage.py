@@ -1,5 +1,5 @@
 """The compulsory usage ledger (PLAN.md §3.6): attribution, prices, cost, the JSONL fallback and
-the roll-ups behind GET /usage/summary and the job `usage` block (§4.2)."""
+the roll-ups behind GET /usage/summary and the per-ingest `usage` block."""
 
 import logging
 import threading
@@ -16,14 +16,26 @@ logger = logging.getLogger(__name__)
 
 # The by_* breakdowns of the summary; every ledger group is additionally keyed by `status`.
 BREAKDOWNS = ("operation", "model", "environment", "client_tag", "day")
+# §3.6 ledger counters, summed by every usage roll-up together with estimated_cost_usd.
+USAGE_TOKEN_FIELDS = (
+    "input_tokens",
+    "cached_input_tokens",
+    "cache_write_tokens",
+    "cache_write_30m_tokens",
+    "cache_write_12h_tokens",
+    "output_tokens",
+    "reasoning_tokens",
+    "total_tokens",
+)
 
 _fallback_lock = threading.Lock()
 
 
 @dataclass(frozen=True)
 class UsageContext:
-    """Attribution stamped on every paid call (§3.6). `records` collects the rows written while
-    serving one request, for its per-request `usage` block."""
+    """Attribution stamped on every paid call (§3.6): project_id is the tenant, source_id the
+    document, job_id the BullMQ job. `records` collects the rows one ingest writes, for its
+    `usage` block."""
 
     project_id: str | None = None
     source_id: str | None = None
@@ -122,8 +134,16 @@ def rollup(groups: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
     return summary
 
 
-def job_usage_block(groups: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
-    """The `usage` block of GET /jobs/{id} (§4.2): job totals plus one entry per operation."""
+def usage_block(records: Iterable[Mapping[str, Any]]) -> dict[str, Any]:
+    """The `usage` block of one ingest: its ledger rows summed, in total and per operation."""
+    groups = [
+        {
+            "_id": {"operation": row["operation"], "status": row["status"]},
+            "calls": 1,
+            **{name: row[name] for name in (*USAGE_TOKEN_FIELDS, "estimated_cost_usd")},
+        }
+        for row in records
+    ]
     summary = rollup(groups)
     return {**summary["totals"], "by_operation": {row.pop("key"): row for row in summary["by_operation"]}}
 

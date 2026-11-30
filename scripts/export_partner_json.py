@@ -2,10 +2,11 @@
 
     .venv\\Scripts\\python.exe -m scripts.export_partner_json report.pdf --document-id 6650f0c2e4b0a1b2c3d4e5f6 --out exports/report.json
 
-The input is a local path or a public https URL (S3_ALLOWED_HOSTS). Without --use-atlas nothing
-touches MongoDB: api_usage rows are appended to USAGE_FALLBACK_PATH (replay them with mongoimport)
-and figure summaries are not cached. --use-atlas uses MONGODB_URI and MONGODB_DB only, for
-api_usage and figure_summaries; --write-db also replaces this document's rows in
+The input is a local .pdf, .docx, .pptx, .xlsx, .png, .jpg, .jpeg or .webp file, or a public
+https URL (S3_ALLOWED_HOSTS), validated like an upload. Without --use-atlas nothing touches
+MongoDB: api_usage rows are appended to USAGE_FALLBACK_PATH (replay them with mongoimport) and
+figure summaries are not cached. --use-atlas uses MONGODB_URI and MONGODB_DB only, for api_usage
+and figure_summaries; --write-db also replaces this document's rows in
 MONGODB_DB.document_vector_embeddings. No other database is ever created.
 """
 
@@ -30,9 +31,9 @@ from app.rag.partner_pipeline import (
     to_partner_extended_json,
 )
 from app.rag.usage import UsageContext
-from app.storage.document_reader import fetch_public_url
+from app.storage.mongo_store import MongoStore
 from app.storage.partner_store import PartnerTenantStore
-from app.validation.uploads import ValidatedUpload, validate_upload
+from app.validation.uploads import ValidatedUpload, validate_upload, validate_url
 
 
 class JsonlLedger:
@@ -64,12 +65,14 @@ def main(
         parser.error("--write-db needs embeddings; drop --no-embed")
     settings = settings or Settings()
     store = None
+    ledger: Any = JsonlLedger(settings.usage_fallback_path)
     if args.use_atlas:
         mongo = mongo_client or MongoClient(
             settings.mongodb_uri, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=5000, tz_aware=True
         )
-        store = PartnerTenantStore(mongo, args.tenant_id, db_name=settings.mongodb_db, ops_db_name=settings.mongodb_db)
-    ai = AIClient(settings, store or JsonlLedger(settings.usage_fallback_path), openai_client)
+        store = PartnerTenantStore(mongo, args.tenant_id, db_name=settings.mongodb_db)
+        ledger = MongoStore(mongo[settings.mongodb_db])
+    ai = AIClient(settings, ledger, openai_client)
     ctx = UsageContext(project_id=args.tenant_id, source_id=args.document_id, client_tag="partner-export")
     try:
         upload = _validated(args.input, settings, http_client)
@@ -131,16 +134,11 @@ def _cap(value: str) -> int:
 
 
 def _validated(source: str, settings: Settings, http_client: Any) -> ValidatedUpload:
-    """The input checked like an upload (PLAN.md §5.1 steps 2-6), as a temp file the caller deletes."""
-    if "://" not in source:
-        with open(source, "rb") as stream:
-            return validate_upload(Path(source).name, stream, settings)
-    path, filename = fetch_public_url(source, settings.upload_dir, settings, http_client=http_client)
-    try:
-        with path.open("rb") as stream:
-            return validate_upload(filename, stream, settings)
-    finally:
-        path.unlink(missing_ok=True)
+    """The input checked like an upload, as a temp file the caller deletes."""
+    if "://" in source:
+        return validate_url(source, settings, http_client=http_client)
+    with open(source, "rb") as stream:
+        return validate_upload(Path(source).name, stream, settings)
 
 
 def _report(result: PartnerExtractionResult, ctx: UsageContext, rows: int, out: Path) -> str:

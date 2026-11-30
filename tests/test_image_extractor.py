@@ -7,8 +7,8 @@ import io
 from PIL import Image
 
 from app.extractors import image
-from app.extractors.base import VISION_MAX_EDGE, encode_webp, prepare_for_vision
-from factories import INGEST_HEADERS, exif_jpeg_bytes, image_bytes, make_settings, rgba_png_bytes
+from app.extractors.base import VISION_MAX_EDGE, prepare_for_vision
+from factories import DOC_ID, INGEST_HEADERS, OTHER_DOC_ID, exif_jpeg_bytes, image_bytes, make_settings, rgba_png_bytes, seed_document
 from fake_openai import embed_inputs, text_response
 
 
@@ -16,11 +16,11 @@ def opened(data):
     return Image.open(io.BytesIO(data))
 
 
-def ingest(client, data, filename, source_id):
+def ingest(client, data, filename, document_id):
     return client.post(
         "/api/v1/documents/ingest",
         headers=INGEST_HEADERS,
-        data={"project_id": "demo", "source_id": source_id},
+        data={"document_id": document_id},
         files={"file": (filename, data)},
     )
 
@@ -50,31 +50,27 @@ def test_transparency_is_flattened_on_white():
     assert (flat.getpixel((5, 5)), flat.getpixel((60, 5))) == ((255, 255, 255), (255, 0, 0))
 
 
-def test_large_images_are_downscaled_for_vision_and_clients():
-    original = image_bytes("PNG", (3000, 1000))
-    vision = opened(prepare_for_vision(original)[0])
+def test_large_images_are_downscaled_for_vision():
+    vision = opened(prepare_for_vision(image_bytes("PNG", (3000, 1000)))[0])
     assert vision.width == VISION_MAX_EDGE and abs(vision.height - 683) <= 1
-    webp = opened(encode_webp(original, 1600, 85))
-    assert webp.format == "WEBP" and webp.width == 1600 and abs(webp.height - 533) <= 1
 
 
-def test_ingested_image_is_untouched_and_its_copy_hits_the_cache(client, db, fake_openai, upload_dir):
+def test_an_ingested_image_is_one_chunk_and_its_copy_hits_the_cache(client, mongo, db, fake_openai):
     data = rgba_png_bytes()
+    seed_document(mongo)
+    seed_document(mongo, OTHER_DOC_ID)
     fake_openai.results = [text_response("A red square on white."), embed_inputs]
-    assert ingest(client, data, "diagram.png", "img-1").status_code == 202
+    assert ingest(client, data, "diagram.png", DOC_ID).status_code == 201
 
-    [parent] = db.parents.find({"source_id": "img-1"})
-    assert (parent["content_type"], parent["locator"], parent["vision_status"]) == ("figure", {"image": True}, "done")
-    assert parent["text"] == "diagram.png | image\nA red square on white.\n\nCaption: image file diagram.png"
+    [row] = db.document_vector_embeddings.find({"documentId": DOC_ID})
+    assert row["chunkData"] == "Figure (image): A red square on white.\nCaption: image file diagram.png"
     [vision_request] = [request for endpoint, request in fake_openai.calls if endpoint == "responses.create"]
     assert vision_request["input"][0]["content"][1]["image_url"].startswith("data:image/png;base64,")
-    stored = upload_dir / "img-1" / f"{hashlib.sha256(data).hexdigest()}.png"
-    assert stored.read_bytes() == data  # flattened in memory; the original file is never written
 
     seen = len(fake_openai.calls)
     fake_openai.results = [embed_inputs]
-    copy_job = ingest(client, data, "copy-of-diagram.png", "img-2").json()["job_id"]
+    copy = ingest(client, data, "copy-of-diagram.png", OTHER_DOC_ID)
+    assert copy.json()["counts"]["figures"]["cached"] == 1
     assert [endpoint for endpoint, _ in fake_openai.calls[seen:]] == ["embeddings.create"]
-    assert db.jobs.find_one({"_id": copy_job})["counts"]["figures"]["cached"] == 1
-    [copy] = db.parents.find({"source_id": "img-2"})
-    assert copy["text"] == "copy-of-diagram.png | image\nA red square on white.\n\nCaption: image file copy-of-diagram.png"
+    [copy_row] = db.document_vector_embeddings.find({"documentId": OTHER_DOC_ID})
+    assert copy_row["chunkData"] == "Figure (image): A red square on white.\nCaption: image file copy-of-diagram.png"

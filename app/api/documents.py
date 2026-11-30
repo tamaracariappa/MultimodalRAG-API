@@ -1,145 +1,125 @@
-"""Ingest intake, job polling, document reads and DELETE; every route needs the ingest scope."""
+"""Ingest (upload or URL), document status and DELETE; every route needs an ingest API key.
 
-import hashlib
+Both ingest routes are synchronous: they answer 201 once the document's rows are in
+document_vector_embeddings, through the same ingest_document path the BullMQ worker runs.
+"""
+
 import logging
-import uuid
+from collections.abc import Callable
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, Path, Response, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Path, Query, UploadFile
 
-from app.api.deps import ClientTagDep, JobsDep, RequestIdDep, SettingsDep, StoreDep, require_scope
-from app.config import config_fingerprint
-from app.errors import AppError, source_busy, source_not_found, source_project_mismatch
-from app.rag.usage import job_usage_block
+from app.api.deps import AIDep, ClientTagDep, MongoDep, RequestIdDep, SettingsDep, require_ingest_key
+from app.config import Settings
+from app.rag.openai_client import AIClient
+from app.rag.partner_pipeline import ingest_document, tenant_store
+from app.rag.usage import UsageContext
 from app.schemas import (
-    ID_PATTERN,
-    JOB_ID_PATTERN,
+    DEFAULT_TENANT,
+    OBJECT_ID_PATTERN,
     DeleteResponse,
     DocumentResponse,
     ErrorResponse,
-    IngestAccepted,
-    IngestUnchanged,
-    JobResponse,
+    IngestResponse,
+    IngestUrlRequest,
 )
-from app.storage import document_reader
-from app.storage.mongo_store import BUSY_STATUSES
-from app.validation.uploads import validate_upload
+from app.storage.partner_store import TENANT_ID_PATTERN
+from app.validation.uploads import ValidatedUpload, validate_upload, validate_url
 
 logger = logging.getLogger(__name__)
 
 router = APIRouter(
-    prefix="/api/v1",
+    prefix="/api/v1/documents",
     tags=["documents"],
-    dependencies=[Depends(require_scope("ingest"))],
-    responses={status: {"model": ErrorResponse} for status in (401, 403, 422)},
+    dependencies=[Depends(require_ingest_key)],
+    responses={status: {"model": ErrorResponse} for status in (400, 401, 404, 409, 500)},
 )
 
-SourceId = Annotated[str, Path(pattern=ID_PATTERN)]
-JobId = Annotated[str, Path(pattern=JOB_ID_PATTERN)]
+DocumentId = Annotated[str, Path(pattern=OBJECT_ID_PATTERN)]
+TenantQuery = Annotated[str, Query(pattern=TENANT_ID_PATTERN)]
 
 
-@router.post("/documents/ingest", status_code=202)
-def ingest_document(
-    response: Response,
+@router.post("/ingest", status_code=201)
+def ingest_upload(
     file: Annotated[UploadFile, File()],
-    project_id: Annotated[str, Form(pattern=ID_PATTERN)],
-    store: StoreDep,
+    document_id: Annotated[str, Form(pattern=OBJECT_ID_PATTERN)],
     settings: SettingsDep,
-    jobs: JobsDep,
-    client_tag: ClientTagDep,
+    mongo: MongoDep,
+    ai: AIDep,
     request_id: RequestIdDep,
-    source_id: Annotated[str | None, Form(pattern=ID_PATTERN)] = None,
+    client_tag: ClientTagDep,
+    tenant_id: Annotated[str, Form(pattern=TENANT_ID_PATTERN)] = DEFAULT_TENANT,
     force: Annotated[bool, Form()] = False,
-) -> IngestAccepted | IngestUnchanged:
-    """Validate the upload (§5.1), then queue an ingest job (§3.8 A), or answer 200 when the
-    identical file is already live under the same configuration (§3.8 C)."""
-    upload = validate_upload(file.filename, file.file, settings)
-    try:
-        sid = source_id or hashlib.sha256(f"{project_id}:{upload.file_hash}".encode()).hexdigest()[:24]
-        source = store.get_source(sid)
-        if source is not None and source["project_id"] != project_id:
-            raise source_project_mismatch(sid)
-        if source is not None and source["status"] in BUSY_STATUSES:
-            # Before the unchanged rule: the live file may be about to be replaced by the busy job.
-            raise source_busy(sid)
-        fingerprint = config_fingerprint(settings)
-        if source is not None and not force and store.is_unchanged(source, upload.file_hash, fingerprint):
-            response.status_code = 200
-            return IngestUnchanged(source_id=sid)
-
-        job_id = uuid.uuid4().hex
-        pre_image = store.lock_source(sid, project_id, job_id)
-        created = queued = False
-        try:
-            storage_ref, created = document_reader.store_upload(
-                upload.path, settings.upload_dir, sid, upload.file_hash, upload.suffix
-            )
-            store.insert_job(
-                job_id,
-                kind="ingest",
-                source_id=sid,
-                project_id=project_id,
-                file={
-                    "filename": upload.filename,
-                    "file_type": upload.file_type,
-                    "mime_type": upload.mime_type,
-                    "size_bytes": upload.size_bytes,
-                    "file_hash": upload.file_hash,
-                    "storage_ref": storage_ref,
-                },
-                options={"force": force, "max_vision_calls": settings.max_vision_calls_per_ingest},
-                client_tag=client_tag,
-                request_id=request_id,
-            )
-            queued = True
-            jobs.submit(job_id)
-        except Exception as exc:
-            # §3.8 A8: release the lock exactly as found, drop a file this request created and fail
-            # a job that could not be scheduled.
-            store.unlock_source(sid, job_id, pre_image)
-            if created:
-                document_reader.remove_file(storage_ref)
-            if queued:
-                error = {"type": type(exc).__name__, "message": "The job could not be scheduled."}
-                store.finish_job(job_id, "failed", error=error)
-            raise
-    finally:
-        upload.path.unlink(missing_ok=True)
-
-    logger.info("Queued ingest job %s for source %s (request_id=%s)", job_id, sid, request_id)
-    poll_url = f"/api/v1/jobs/{job_id}"
-    response.headers["Location"] = poll_url
-    return IngestAccepted(job_id=job_id, source_id=sid, poll_url=poll_url)
+    max_vision_calls: Annotated[int | None, Form(ge=0)] = None,
+) -> IngestResponse:
+    """Validate an uploaded file and embed it into document_vector_embeddings."""
+    ctx = UsageContext(project_id=tenant_id, source_id=document_id, request_id=request_id, client_tag=client_tag)
+    load = lambda: validate_upload(file.filename, file.file, settings)  # noqa: E731
+    return _ingest(load, document_id, tenant_id, force, max_vision_calls, settings=settings, mongo=mongo, ai=ai, ctx=ctx)
 
 
-@router.get("/jobs/{job_id}")
-def get_job(job_id: JobId, store: StoreDep) -> JobResponse:
-    job = store.get_job(job_id)
-    if job is None:
-        raise AppError(404, "job_not_found", f"Job '{job_id}' was not found.")
-    usage = job_usage_block(store.job_usage(job_id))
-    return JobResponse.model_validate(job | {"job_id": job["_id"], "usage": usage})
-
-
-@router.get("/documents/{source_id}")
-def get_document(source_id: SourceId, store: StoreDep) -> DocumentResponse:
-    source = store.get_source(source_id)
-    if source is None:
-        raise source_not_found(source_id)
-    return DocumentResponse.model_validate(source | {"source_id": source["_id"]})
-
-
-@router.delete("/documents/{source_id}")
-def delete_document(source_id: SourceId, store: StoreDep, settings: SettingsDep) -> DeleteResponse:
-    """§3.8 D: hide the source, cancel a queued job, remove rows and files, then the source itself."""
-    job_cancelled = store.begin_delete(source_id)
-    chunks_deleted, parents_deleted = store.purge_source_rows(source_id)
-    document_reader.remove_source_files(settings.upload_dir, source_id)
-    store.finish_delete(source_id)
-    return DeleteResponse(
-        source_id=source_id,
-        deleted=True,
-        job_cancelled=job_cancelled,
-        chunks_deleted=chunks_deleted,
-        parents_deleted=parents_deleted,
+@router.post("/ingest-url", status_code=201)
+def ingest_from_url(
+    body: IngestUrlRequest,
+    settings: SettingsDep,
+    mongo: MongoDep,
+    ai: AIDep,
+    request_id: RequestIdDep,
+    client_tag: ClientTagDep,
+) -> IngestResponse:
+    """Download a public HTTPS file (S3_ALLOWED_HOSTS), validate it and embed it."""
+    ctx = UsageContext(project_id=body.tenant_id, source_id=body.document_id, request_id=request_id, client_tag=client_tag)
+    load = lambda: validate_url(body.url, settings)  # noqa: E731
+    return _ingest(
+        load, body.document_id, body.tenant_id, body.force, body.max_vision_calls, settings=settings, mongo=mongo, ai=ai, ctx=ctx
     )
+
+
+@router.get("/{document_id}")
+def get_document(
+    document_id: DocumentId, settings: SettingsDep, mongo: MongoDep, tenant_id: TenantQuery = DEFAULT_TENANT
+) -> DocumentResponse:
+    """The partner document's embedding status and its number of rows; 404 when it is missing or deleted."""
+    store = tenant_store(mongo, tenant_id, settings)
+    doc = store.read_document(document_id)
+    return DocumentResponse(
+        document_id=document_id,
+        tenant_id=tenant_id,
+        embedding_status=doc.get("embeddingStatus"),
+        document_parsed_status=doc.get("documentParsedStatus"),
+        embedding_skip_reason=doc.get("embeddingSkipReason"),
+        chunks=store.count_embeddings(document_id),
+    )
+
+
+@router.delete("/{document_id}")
+def delete_document(
+    document_id: DocumentId, settings: SettingsDep, mongo: MongoDep, tenant_id: TenantQuery = DEFAULT_TENANT
+) -> DeleteResponse:
+    """Remove the document's rows (409 while it is processing); repeating it is harmless."""
+    deleted = tenant_store(mongo, tenant_id, settings).delete_embeddings(document_id)
+    logger.info("Deleted %d rows of document %s (tenant %s)", deleted, document_id, tenant_id)
+    return DeleteResponse(document_id=document_id, tenant_id=tenant_id, chunks_deleted=deleted)
+
+
+def _ingest(
+    load: Callable[[], ValidatedUpload],
+    document_id: str,
+    tenant_id: str,
+    force: bool,
+    max_vision_calls: int | None,
+    *,
+    settings: Settings,
+    mongo: object,
+    ai: AIClient,
+    ctx: UsageContext,
+) -> IngestResponse:
+    """409 rules first (claim), then the shared ingest path."""
+    store = tenant_store(mongo, tenant_id, settings)
+    store.claim(document_id, force=force)
+    summary = ingest_document(
+        load, document_id=document_id, store=store, ai=ai, settings=settings, ctx=ctx, max_vision_calls=max_vision_calls
+    )
+    logger.info("Embedded document %s (tenant %s): %d rows", document_id, tenant_id, summary.chunks_created)
+    return IngestResponse.model_validate(summary, from_attributes=True)

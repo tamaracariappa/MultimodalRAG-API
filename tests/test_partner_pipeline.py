@@ -1,5 +1,6 @@
 """Partner plugin (app/rag/partner_pipeline.py): flat chunking, embedding rows, Extended JSON and
-the export CLI. Offline: FakeOpenAI, mongomock and httpx.MockTransport."""
+the export CLI. The ingest_document path itself is covered by tests/test_documents_api.py and
+tests/test_worker.py. Offline: FakeOpenAI, mongomock and httpx.MockTransport."""
 
 import json
 import re
@@ -105,11 +106,12 @@ def test_chunks_follow_the_page_then_text_table_figure():
 
 
 def test_extraction_summarises_figures_and_reuses_the_tenant_cache(report, settings, mongo):
-    store = PartnerTenantStore(mongo, "acme", db_name=TEST_DB, ops_db_name=TEST_DB)
+    store = PartnerTenantStore(mongo, "acme", db_name=TEST_DB)
+    ledger = MongoStore(mongo[TEST_DB])
     fake = FakeOpenAI(text_response("A gray checkerboard."), text_response("Four blue bars."))
     run = {"settings": settings, "ctx": UsageContext(), "cache_store": store}
 
-    result = pp.extract_partner_chunks(report, "report.pdf", "pdf", ai=AIClient(settings, store, fake), **run)
+    result = pp.extract_partner_chunks(report, "report.pdf", "pdf", ai=AIClient(settings, ledger, fake), **run)
 
     assert result.counts == {
         "units": 2,
@@ -126,7 +128,7 @@ def test_extraction_summarises_figures_and_reuses_the_tenant_cache(report, setti
         "Figure (page 2): Four blue bars.",
     }
 
-    again = pp.extract_partner_chunks(report, "report.pdf", "pdf", ai=AIClient(settings, store, FakeOpenAI()), **run)
+    again = pp.extract_partner_chunks(report, "report.pdf", "pdf", ai=AIClient(settings, ledger, FakeOpenAI()), **run)
     assert again.counts["figures"]["cached"] == 2  # no vision call the second time
     assert [chunk.chunk_data for chunk in again.chunks] == [chunk.chunk_data for chunk in result.chunks]
 

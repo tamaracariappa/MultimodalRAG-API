@@ -7,30 +7,25 @@ import re
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
-from typing import Any, Literal, TypeVar
+from typing import Any, TypeVar
 
 import openai
 from bson import ObjectId
 from openai.types import CreateEmbeddingResponse
-from openai.types.responses import ParsedResponse
-from pydantic import BaseModel, Field, ValidationError
 
 from app.config import Settings
 from app.errors import UpstreamUnavailableError
-from app.rag.usage import UsageContext, estimate_cost, record_usage
-from app.storage.mongo_store import USAGE_TOKEN_FIELDS, MongoStore
+from app.rag.usage import USAGE_TOKEN_FIELDS, UsageContext, estimate_cost, record_usage
 
 logger = logging.getLogger(__name__)
 
 T = TypeVar("T")
-SchemaT = TypeVar("SchemaT", bound=BaseModel)
 
 EMBED_BATCH = 128  # inputs per embeddings request (§5.6)
-# §5.6 caps; they include reasoning tokens.
-MAX_OUTPUT_TOKENS = {"vision_summary": 2000, "ocr": 4000, "crag_grade": 4000, "query_rewrite": 1000, "answer": 6000}
+MAX_OUTPUT_TOKENS = {"vision_summary": 2000, "ocr": 4000}  # §5.6 caps; they include reasoning tokens
 SECRET_RE = re.compile(r"sk-[A-Za-z0-9_*-]{6,}")
 
-# §5.4. Slice 3 keys the figure-summary cache on its sha256 prefix (prompt_sha).
+# §5.4. The figure-summary cache is keyed on its sha256 prefix (PROMPT_SHA).
 VISION_PROMPT = """\
 Describe this figure so that it can be found by search and understood without the image.
 Name every labelled box, axis, arrow, legend entry and table cell using the exact wording
@@ -41,7 +36,7 @@ No preamble, no speculation beyond what is shown.
 Text printed around the figure: {caption}"""
 PROMPT_SHA = hashlib.sha256(VISION_PROMPT.encode()).hexdigest()[:8]
 
-# Scanned PDF pages. Its sha256 prefix keys the transcription cache and the config fingerprint.
+# Scanned PDF pages. Its sha256 prefix keys the transcription cache.
 OCR_PROMPT = """\
 Transcribe this scanned document page verbatim as Markdown.
 Transcribe all printed text in reading order, keeping headings, paragraphs and lists.
@@ -51,44 +46,19 @@ No preamble, no summary, no commentary: output only the transcription."""
 OCR_PROMPT_SHA = hashlib.sha256(OCR_PROMPT.encode()).hexdigest()[:8]
 
 
-class Grade(BaseModel):
-    ref: str = Field(description="The block label, e.g. P3.")
-    score: Literal[0, 1, 2, 3]
-    reason: str = Field(description="At most 20 words.")
-
-
-class Grades(BaseModel):
-    """crag_grade output (§5.5)."""
-
-    grades: list[Grade]
-
-
-class Rewrite(BaseModel):
-    """query_rewrite output (§5.5)."""
-
-    query: str
-
-
-class Answer(BaseModel):
-    """answer output (§5.5); `cited` holds evidence block numbers."""
-
-    answer: str
-    cited: list[int]
-    abstained: bool
-
-
 class AIClient:
-    """The five OpenAI operations of §5.6 plus ocr. The SDK client is private and owns 429/5xx
-    retries and backoff; every public method requires a keyword-only UsageContext."""
+    """Embeddings, figure summaries and page OCR. The SDK client is private and owns 429/5xx
+    retries and backoff; every public method requires a keyword-only UsageContext. `store` is the
+    ledger sink: anything with insert_usage(record)."""
 
-    def __init__(self, settings: Settings, store: MongoStore, client: Any = None) -> None:
+    def __init__(self, settings: Settings, store: Any, client: Any = None) -> None:
         if client is None and settings.openai_api_key:
             client = openai.OpenAI(
                 api_key=settings.openai_api_key,
                 max_retries=settings.openai_max_retries,
                 timeout=settings.openai_timeout_s,
             )
-        self._client = client  # None without a key (dev/test only): every call answers 503
+        self._client = client  # None without a key (dev/test only): every call fails
         self._settings = settings
         self._store = store
 
@@ -122,25 +92,6 @@ class AIClient:
         """ocr: a verbatim Markdown transcription of one scanned page, sent as a data: URL."""
         return self._vision("ocr", self._settings.ocr_model, OCR_PROMPT, image_data_url, ctx=ctx)
 
-    def grade_parents(self, prompt: str, *, ctx: UsageContext, items: int) -> Grades:
-        """crag_grade: one batched call scoring `items` evidence blocks (§5.5 step 3)."""
-        settings = self._settings
-        return self._parse(
-            "crag_grade", settings.crag_model, settings.crag_reasoning_effort, prompt, Grades, ctx=ctx, items=items
-        )
-
-    def rewrite_query(self, prompt: str, *, ctx: UsageContext) -> Rewrite:
-        """query_rewrite: one standalone search query (§5.5 step 4)."""
-        settings = self._settings
-        return self._parse(
-            "query_rewrite", settings.crag_model, settings.crag_reasoning_effort, prompt, Rewrite, ctx=ctx
-        )
-
-    def generate_answer(self, prompt: str, *, ctx: UsageContext) -> Answer:
-        """answer: a cited answer over numbered evidence blocks (§5.5 step 6)."""
-        settings = self._settings
-        return self._parse("answer", settings.answer_model, settings.answer_reasoning_effort, prompt, Answer, ctx=ctx)
-
     def _vision(self, operation: str, model: str, prompt: str, image_data_url: str, *, ctx: UsageContext) -> str:
         """One prompt and one image; VISION_DETAIL and VISION_REASONING_EFFORT apply to both
         image operations."""
@@ -165,37 +116,9 @@ class AIClient:
         )
         return response.output_text.strip()
 
-    def _parse(
-        self,
-        operation: str,
-        model: str,
-        effort: str,
-        prompt: str,
-        schema: type[SchemaT],
-        *,
-        ctx: UsageContext,
-        items: int = 1,
-    ) -> SchemaT:
-        """A Structured Outputs call; `_call` has already rejected a response without a parse."""
-        response = self._call(
-            operation,
-            model,
-            lambda: self._client.responses.parse(
-                model=model,
-                input=prompt,
-                text_format=schema,
-                reasoning={"effort": effort},
-                store=False,
-                max_output_tokens=MAX_OUTPUT_TOKENS[operation],
-            ),
-            ctx=ctx,
-            items=items,
-        )
-        return response.output_parsed
-
     def _call(self, operation: str, model: str, fn: Callable[[], T], *, ctx: UsageContext, items: int) -> T:
         """Run one SDK call and write exactly one ledger row for it, success or error (§3.6).
-        Failures surface as UpstreamUnavailableError (503), chained to the SDK error if any."""
+        Failures surface as UpstreamUnavailableError (500), chained to the SDK error if any."""
         if self._client is None:
             logger.error("OPENAI_API_KEY is not set; the %s call was not sent.", operation)
             raise UpstreamUnavailableError()
@@ -235,7 +158,7 @@ class AIClient:
 
         try:
             response = fn()
-        except (openai.OpenAIError, ValidationError) as exc:
+        except openai.OpenAIError as exc:
             log(**_describe(exc))
             raise UpstreamUnavailableError() from exc
         failure = _unusable(response, settings.embedding_dimensions)
@@ -246,13 +169,8 @@ class AIClient:
         return response
 
 
-def _describe(exc: Exception) -> dict[str, Any]:
+def _describe(exc: openai.OpenAIError) -> dict[str, Any]:
     """Ledger error fields for a call that raised: no usage came back, so its tokens stay zero."""
-    if isinstance(exc, ValidationError):
-        # ponytail: responses.parse validates the structured output itself and raises before the
-        # usage is visible (e.g. JSON cut off by max_output_tokens), so this paid call is logged with
-        # zero tokens. Upgrade path: responses.with_raw_response, if such rows appear in the ledger.
-        return {"error_type": "parse_error", "error_message": "Structured output failed schema validation."}
     body = getattr(exc, "body", None)
     message = body.get("message") if isinstance(body, dict) else None
     return {
@@ -273,8 +191,6 @@ def _unusable(response: Any, dimensions: int) -> str | None:
     parts = [part for item in response.output if item.type == "message" for part in item.content]
     if any(part.type == "refusal" for part in parts):
         return "refusal"
-    if isinstance(response, ParsedResponse):
-        return None if response.output_parsed is not None else "parse_error"
     return None if response.output_text.strip() else "parse_error"
 
 

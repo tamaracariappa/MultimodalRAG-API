@@ -1,5 +1,5 @@
-"""No bypass (PLAN.md Slice 2): only app/rag/openai_client.py imports openai, and every public
-AIClient method (and _call) requires a keyword-only UsageContext."""
+"""No bypass: only app/rag/openai_client.py imports openai, AIClient offers exactly embed,
+summarize_figure and ocr_page, and each of them (and _call) requires a keyword-only UsageContext."""
 
 import ast
 import inspect
@@ -24,7 +24,7 @@ def imports_openai(path: Path) -> bool:
 
 
 def test_only_the_client_module_imports_openai():
-    sources = [path for folder in ("app", "evals") for path in (ROOT / folder).rglob("*.py")]
+    sources = [path for folder in ("app", "scripts") for path in (ROOT / folder).rglob("*.py")]
     importers = {path.relative_to(ROOT).as_posix() for path in sources if imports_openai(path)}
     assert importers == {"app/rag/openai_client.py"}
 
@@ -35,15 +35,7 @@ def test_every_ai_call_requires_a_keyword_only_ctx():
         for name, method in inspect.getmembers(AIClient, inspect.isfunction)
         if not name.startswith("_") or name == "_call"
     }
-    assert set(methods) == {
-        "embed",
-        "summarize_figure",
-        "ocr_page",
-        "grade_parents",
-        "rewrite_query",
-        "generate_answer",
-        "_call",
-    }
+    assert set(methods) == {"embed", "summarize_figure", "ocr_page", "_call"}
     for name, method in methods.items():
         ctx = inspect.signature(method).parameters["ctx"]
         assert ctx.kind is inspect.Parameter.KEYWORD_ONLY, name

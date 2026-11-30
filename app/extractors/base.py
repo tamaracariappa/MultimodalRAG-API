@@ -17,7 +17,7 @@ VISION_MAX_EDGE = 2048  # long edge, in pixels, of an image sent to the vision m
 class ExtractedText:
     unit: int  # page / slide / section / sheet ordinal, 1-based
     text: str
-    locator: dict  # citation locator, e.g. {"page": 7}
+    locator: dict  # citation locator, e.g. {"page": 7}, {"slide": 3, "title": "..."}, {"section": 2}
     heading_path: tuple[str, ...] = ()
 
 
@@ -33,11 +33,11 @@ class ExtractedTable:
 @dataclass
 class FigureCandidate:
     unit: int
-    figure_locator: dict  # renderer input (shapes in §5.4)
+    figure_locator: dict  # renderer input: pdf_raster, pdf_vector, image or ooxml_media
     locator: dict  # citation locator
     image_hash: str
     caption: str  # nearby text, never empty (fallback label)
-    area: float  # drawn area in pt²; vision priority
+    area: float  # drawn area in pt² (PDF) or pixels (images, Office pictures); vision priority
 
 
 @dataclass(frozen=True)
@@ -68,12 +68,6 @@ def prepare_for_vision(data: bytes) -> tuple[bytes, str]:
     if is_jpeg:
         return _encoded(image, "JPEG", quality=90), "image/jpeg"
     return _encoded(image, "PNG"), "image/png"
-
-
-def encode_webp(data: bytes, max_edge: int, quality: int) -> bytes:
-    """A client copy of a figure: normalised like the vision copy, then WebP."""
-    image, _ = _normalised(data, max_edge)
-    return _encoded(image, "WEBP", quality=quality)
 
 
 def _normalised(data: bytes, max_edge: int) -> tuple[Image.Image, bool]:

@@ -1,5 +1,6 @@
 """fetch_public_url: the SSRF guard, the size caps (HEAD and streaming), redirects, upstream errors
-and temp-file cleanup. httpx.MockTransport answers every request; no socket is opened."""
+and temp-file cleanup. Refusals are 400, transient failures 500. httpx.MockTransport answers
+every request; no socket is opened."""
 
 import httpx
 import pytest
@@ -43,6 +44,7 @@ def refused(code, url, upload_dir, settings, server):
     with pytest.raises(AppError) as caught:
         fetch_public_url(url, upload_dir, settings, http_client=server.client())
     assert caught.value.code == code
+    assert caught.value.status_code == (500 if code == "fetch_failed" else 400)
     assert temp_files(upload_dir) == []  # nothing is left behind
     return caught.value
 
@@ -69,7 +71,17 @@ def test_downloads_the_object_and_names_it_from_the_url(settings, upload_dir):
         "https://files.localhost/a.pdf",
         "https://printer.local/a.pdf",
         "https://intranet/a.pdf",
+        "https://nas.lan/a.pdf",
         "https://bucket.s3.amazonaws.com/docs/",
+        "https://bucket.s3.amazonaws.com/my report.pdf",
+        " https://bucket.s3.amazonaws.com/a.pdf",
+        "https://bucket.s3.amazonaws.com/a.pdf\n",
+        "https://bucket.s3.amazonaws.com/a\x00.pdf",
+        "https://bucket.s3.amazonaws.com:99999/a.pdf",
+        "https://[::1/a.pdf",
+        "https:///a.pdf",
+        "",
+        "https://bucket.s3.amazonaws.com/" + "a" * 5000 + ".pdf",
     ],
     ids=[
         "http",
@@ -84,12 +96,22 @@ def test_downloads_the_object_and_names_it_from_the_url(settings, upload_dir):
         "localhost-subdomain",
         "mdns-name",
         "single-label",
+        "private-lan-name",
         "no-file-name",
+        "space",
+        "leading-space",
+        "trailing-newline",
+        "nul",
+        "bad-port",
+        "bad-ipv6",
+        "no-host",
+        "empty",
+        "too-long",
     ],
 )
 def test_unsafe_urls_are_refused_before_any_request(settings, upload_dir, url):
     server = Server()
-    assert refused("url_not_allowed", url, upload_dir, settings, server).status_code == 400
+    refused("url_not_allowed", url, upload_dir, settings, server)
     assert server.requests == []
 
 
@@ -153,20 +175,30 @@ def test_an_empty_body_is_refused(settings, upload_dir, content):
 
 @pytest.mark.parametrize(
     ("status", "code", "http_status"),
-    [(404, "file_unavailable", 400), (403, "file_unavailable", 400), (503, "fetch_failed", 502)],
+    [
+        (404, "file_unavailable", 400),
+        (403, "file_unavailable", 400),
+        (410, "file_unavailable", 400),
+        (500, "fetch_failed", 500),
+        (503, "fetch_failed", 500),
+    ],
 )
-def test_error_statuses_are_permanent_or_transient(settings, upload_dir, status, code, http_status):
+def test_broken_links_are_400_and_server_errors_500(settings, upload_dir, status, code, http_status):
     error = refused(code, URL, upload_dir, settings, Server(get=lambda request: httpx.Response(status)))
     assert error.status_code == http_status
 
 
-def test_a_transport_error_is_transient(settings, upload_dir):
+@pytest.mark.parametrize(
+    "failure",
+    [httpx.ConnectTimeout, httpx.ConnectError, httpx.ReadTimeout],
+    ids=["connect-timeout", "dns-or-refused", "read-timeout"],
+)
+def test_transport_failures_are_transient(settings, upload_dir, failure):
     def unreachable(request):
-        raise httpx.ConnectTimeout("timed out", request=request)
+        raise failure("unreachable", request=request)
 
     error = refused("fetch_failed", URL, upload_dir, settings, Server(get=unreachable))
-    assert error.status_code == 502
-    assert isinstance(error.__cause__, httpx.ConnectTimeout)
+    assert isinstance(error.__cause__, failure)
 
 
 def test_a_failure_mid_stream_removes_the_partial_file(settings, upload_dir):

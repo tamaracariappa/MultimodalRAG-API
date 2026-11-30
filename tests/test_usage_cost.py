@@ -4,9 +4,8 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import Settings
-from app.rag.usage import DEFAULT_PRICES, estimate_cost, price_table
-from app.storage.mongo_store import USAGE_TOKEN_FIELDS
-from factories import INGEST_KEY, QUERY_KEY, make_settings
+from app.rag.usage import DEFAULT_PRICES, USAGE_TOKEN_FIELDS, estimate_cost, price_table
+from factories import INGEST_KEY, make_settings
 
 LUNA = DEFAULT_PRICES["gpt-6-luna"]
 # §3.6 cache-write vectors: gpt-6-luna, 10,000 input of which 2,000 cached and 4,000 written, 500 output.
@@ -77,10 +76,10 @@ def test_a_pricing_override_keeps_explicit_cache_write_rates():
 
 def test_a_new_model_starts_once_it_has_a_price(tmp_path):
     rates = '{"gpt-7": {"input": 2, "cached_input": 0.2, "output": 8}}'
-    assert make_settings(tmp_path, answer_model="gpt-7", openai_pricing_json=rates).prices["gpt-7"].input == 2
+    assert make_settings(tmp_path, ocr_model="gpt-7", openai_pricing_json=rates).prices["gpt-7"].input == 2
 
 
-@pytest.mark.parametrize("field", ["embedding_model", "vision_model", "crag_model", "answer_model"])
+@pytest.mark.parametrize("field", ["embedding_model", "vision_model", "ocr_model"])
 def test_a_configured_model_without_a_price_fails_startup(tmp_path, field):
     with pytest.raises(ValidationError, match="no price for model"):
         make_settings(tmp_path, **{field: "gpt-unpriced"})
@@ -119,7 +118,7 @@ def test_prod_refuses_to_start_without_an_openai_key(tmp_path):
 def test_empty_values_in_an_env_file_mean_defaults(tmp_path):
     env_file = tmp_path / ".env"
     env_file.write_text(
-        f"INGEST_API_KEYS={INGEST_KEY}\nQUERY_API_KEYS={QUERY_KEY}\nMONGODB_URI=mongodb://offline.invalid\n"
+        f"INGEST_API_KEYS={INGEST_KEY}\nMONGODB_URI=mongodb://offline.invalid\n"
         "VISION_REASONING_EFFORT=\nOPENAI_PRICING_JSON=\nOPENAI_TIMEOUT_S=\n",
         encoding="utf-8",
     )

@@ -7,7 +7,7 @@ import pytest
 from PIL import Image
 
 from app.extractors import pdf
-from app.rag import chunking
+from app.rag.partner_pipeline import flat_chunks
 from factories import TABLE_ROWS, make_settings, report_pdf_bytes, soft_mask_pdf_bytes
 
 
@@ -56,9 +56,9 @@ def test_table_lead_in_is_the_text_printed_above_it(report):
     [table] = extract(report).tables
     assert table.lead_in.startswith("Quarterly report Revenue grew")
     assert table.lead_in.endswith("Table 1: Revenue by region")
-    [parent] = chunking.table_parents("report.pdf", table)
-    assert parent.text.startswith("report.pdf | page 1\nQuarterly report")
-    assert "Table 1: Revenue by region\n| Region | Q1 | Q2 |\n|---|---|---|\n| EU | 1.2 | 1.4 |" in parent.text
+    [chunk] = flat_chunks("report.pdf", [], [table], [], [])
+    assert chunk.chunk_data.startswith("Table (page 1): Quarterly report")
+    assert "Table 1: Revenue by region\n| Region | Q1 | Q2 |\n|---|---|---|\n| EU | 1.2 | 1.4 |" in chunk.chunk_data
 
 
 def test_figure_captions_take_the_text_before_and_after(report):
