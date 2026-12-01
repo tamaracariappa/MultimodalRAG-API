@@ -6,7 +6,7 @@ Pictures in the body go through the shared Office media rules (app/extractors/oo
 the text before and after them as caption; header and footer pictures (logos) are never read.
 Content controls (w:sdt) are unwrapped.
 
-ponytail: text inside text boxes and legacy VML pictures are not read; walk w:txbxContent and
+Note: text inside text boxes and legacy VML pictures are not read; walk w:txbxContent and
 v:imagedata if documents depending on them turn up.
 """
 

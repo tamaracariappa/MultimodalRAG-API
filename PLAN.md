@@ -924,7 +924,7 @@ No preamble, no speculation beyond what is shown.
 Text printed around the figure: {caption}
 ```
 
-The caption is formatted into the prompt but not into the cache key (inherited trade-off: identical pixels elsewhere reuse the description, while their own caption is still embedded beside it). Inherited ceiling, kept as a `ponytail:` comment: a raster digest ignores the soft mask.
+The caption is formatted into the prompt but not into the cache key (inherited trade-off: identical pixels elsewhere reuse the description, while their own caption is still embedded beside it). Inherited ceiling, noted in code: a raster digest ignores the soft mask.
 
 **Summarisation order and cap** (per ingest or backfill)
 1. One `$in` lookup of all candidate keys in `figure_summaries`. Hits → `vision_status: done`; free; not counted against the cap.

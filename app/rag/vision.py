@@ -39,7 +39,7 @@ def summary_key(image_hash: str, model: str) -> str:
     """The figure_summaries key (§3.4): the pixels, the model and the prompt. The caption is
     formatted into the prompt but kept out of the key, so identical pixels reuse one description.
 
-    ponytail: a raster's hash is PyMuPDF's digest of its base pixels, which leaves out the soft
+    Note: a raster's hash is PyMuPDF's digest of its base pixels, which leaves out the soft
     mask, so two same-sized flat-ink figures shaped only by their masks would share a summary.
     Fold the mask's digest into the key if such a pair ever turns up.
     """

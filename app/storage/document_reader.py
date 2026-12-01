@@ -39,7 +39,7 @@ def fetch_public_url(url: str, upload_dir: Path, settings: Settings, *, http_cli
     a DNS, connect or read failure or a timeout is transient: 500 fetch_failed. The temp file is
     removed on any error.
 
-    ponytail: host names are checked, not resolved, so the allowlist is the boundary; resolve and
+    Note: host names are checked, not resolved, so the allowlist is the boundary; resolve and
     pin the address if an allowed domain could ever point inside the network.
     """
     parts = _check_url(url, settings.s3_allowed_hosts)

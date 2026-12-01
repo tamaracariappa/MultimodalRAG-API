@@ -394,7 +394,7 @@ def _lettering(cluster: _Cluster, words: _Words) -> bool:
     byline near it makes it look labelled. Bars differ in height and filled
     boxes hold their labels, so neither matches.
 
-    ponytail: one line of capitals only; mixed-case outlines (ascenders,
+    Note: one line of capitals only; mixed-case outlines (ascenders,
     descenders) still pass as a figure. Compare glyph rows if they show up.
     """
     rects = [path["rect"] for path in cluster.paths]

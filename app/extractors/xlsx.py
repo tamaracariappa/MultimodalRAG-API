@@ -45,7 +45,7 @@ def extract(path: Path, filename: str, settings: Settings) -> Extraction:
 def _rows(sheet: Any) -> list[list[str]]:
     """Cell text row by row, without empty rows or trailing empty columns.
 
-    ponytail: a sheet is held in memory whole; MAX_OOXML_UNCOMPRESSED_MB bounds it. Stream rows
+    Note: a sheet is held in memory whole; MAX_OOXML_UNCOMPRESSED_MB bounds it. Stream rows
     into table chunks if sheets of millions of cells ever arrive.
     """
     sheet.reset_dimensions()  # read every stored row, even when the file's <dimension> is wrong
