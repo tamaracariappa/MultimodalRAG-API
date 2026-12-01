@@ -47,6 +47,7 @@ from app.storage.partner_store import (
     PartnerTenantStore,
     is_permanent_skip,
     open_mongo,
+    tenant_db_name,
 )
 from app.validation.uploads import validate_url
 
@@ -105,16 +106,21 @@ def run_job(
     ctx = UsageContext(tenant_id=tenant_id, document_id=document_id, job_id=job_id, client_tag="bullmq")
     with open_mongo(settings) as client:
         previous = PartnerTenantStore(client, tenant_id, settings).start(document_id)
+    logger.info("[%s] job accepted, status=processing", document_id)
     try:
         upload = validate_url(payload.url, settings)
+        logger.info("[%s] file ready (%s, %s)", document_id, upload.file_type, upload.filename)
         try:
             result = extract_partner_chunks(upload.path, upload.filename, upload.file_type, settings=settings, ai=ai, ctx=ctx)
         finally:
             upload.path.unlink(missing_ok=True)
+        logger.info("[%s] extracted %s chunks", document_id, len(result.chunks))
         if not result.chunks:
             raise AppError(400, "empty_extraction", "No text, table or figure could be extracted from the file.")
         docs = embed_partner_chunks(result.chunks, document_id=document_id, ai=ai, ctx=ctx)
+        logger.info("[%s] embeddings generated (%s vectors)", document_id, len(docs))
         summary = document_summary(result.chunks, ai=ai, ctx=ctx)
+        logger.info("[%s] summary %s", document_id, "skipped" if summary is None else "ready")
         if cancelled.is_set():
             raise _timed_out(settings)
         with open_mongo(settings) as client:
@@ -125,6 +131,7 @@ def run_job(
     except Exception as exc:
         _record_failure(settings, tenant_id, document_id, exc, previous, ctx.records)
         raise
+    logger.info("[%s] saved to %s (done)", document_id, tenant_db_name(settings, tenant_id))
     return {
         "documentId": document_id,
         "tenantId": tenant_id,
@@ -238,6 +245,7 @@ async def main(settings: Settings | None = None, *, openai_client: Any = None, s
     No MongoDB connection is opened here: each job phase opens and closes its own."""
     settings = settings or Settings()
     logging.basicConfig(level=settings.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO request lines print the presigned file URL
     removed = sweep_temp_files(settings.upload_dir, settings.job_timeout_s)
     if removed:
         logger.info("Removed %s temp file(s) left by an earlier run", removed)

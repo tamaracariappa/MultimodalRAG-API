@@ -235,7 +235,8 @@ def test_a_job_writes_its_rows_summary_and_usage_to_the_tenant_database(
         assert re.fullmatch(r"\d{4}-\d{2}-\d{2}", row["date"]) and row["date"] == row["ts"].date().isoformat()
     assert temp_files(upload_dir) == []
 
-    events = [record.getMessage() for record in caplog.records if record.name == "app.worker"]
+    messages = [record.getMessage() for record in caplog.records if record.name == "app.worker"]
+    events = [message for message in messages if message.startswith("job ")]
     assert [event.split(" ", 2)[1] for event in events] == ["start", "complete"]
     assert json.loads(events[0].split(" ", 2)[2]) == {
         "queue": queue,
@@ -246,7 +247,15 @@ def test_a_job_writes_its_rows_summary_and_usage_to_the_tenant_database(
         "source": "s3",
         "building": True,
     }
-    assert "very-secret" not in caplog.text and "X-Amz" not in caplog.text
+    assert messages[1:-1] == [  # the stage lines, between job start and job complete
+        f"[{DOC_ID}] job accepted, status=processing",
+        f"[{DOC_ID}] file ready (pdf, report.pdf)",
+        f"[{DOC_ID}] extracted 5 chunks",
+        f"[{DOC_ID}] embeddings generated (5 vectors)",
+        f"[{DOC_ID}] summary ready",
+        f"[{DOC_ID}] saved to {TEST_DB} (done)",
+    ]
+    assert "very-secret" not in caplog.text and "X-Amz" not in caplog.text and S3_HOST not in caplog.text
 
 
 def test_mongodb_is_connected_per_phase_and_never_during_the_work(settings, mongo, s3, connections):
@@ -530,6 +539,7 @@ def test_main_runs_both_queues_without_a_mongodb_connection_and_closes_on_a_sign
     assert connections.made == []  # nothing connects to MongoDB until a job runs
     assert not stale.exists() and "Removed 1 temp file(s) left by an earlier run" in caplog.text
     assert "job timeout 300s" in caplog.text
+    assert logging.getLogger("httpx").level == logging.WARNING  # its request lines carry presigned URLs
 
 
 def test_a_worker_that_fails_to_close_is_logged_and_the_rest_still_close(settings, fakes, monkeypatch, caplog):
