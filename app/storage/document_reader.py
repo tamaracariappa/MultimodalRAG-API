@@ -42,7 +42,7 @@ def fetch_public_url(url: str, upload_dir: Path, settings: Settings, *, http_cli
     Note: host names are checked, not resolved, so the allowlist is the boundary; resolve and
     pin the address if an allowed domain could ever point inside the network.
     """
-    url = url.strip().replace(" ", "%20")
+
     parts = _check_url(url, settings.s3_allowed_hosts)
     filename = re.split(r"[\\/]", unquote(parts.path))[-1].strip()
     if not filename:
@@ -64,8 +64,9 @@ def _check_url(url: str, allowed_hosts: str) -> SplitResult:
     allowed = [name.strip().strip(".").lower() for name in allowed_hosts.split(",") if name.strip().strip(".")]
     if not allowed:
         raise _refused("S3_ALLOWED_HOSTS is empty: public URL fetches are disabled.")
-    if not url or len(url) > MAX_URL_CHARS or any(char.isspace() or unicodedata.category(char) == "Cc" for char in url):
-        raise _refused("The URL is empty, too long, or contains whitespace or control characters.")
+        if not url or len(url) > MAX_URL_CHARS or any(unicodedata.category(char) == "Cc" for char in url):
+            raise _refused("The URL is empty, too long, or contains control characters.")
+
     try:
         parts = urlsplit(url)
         parts.port  # noqa: B018 - parsing the port raises ValueError when it is malformed
