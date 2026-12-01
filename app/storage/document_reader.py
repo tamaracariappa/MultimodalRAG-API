@@ -42,6 +42,7 @@ def fetch_public_url(url: str, upload_dir: Path, settings: Settings, *, http_cli
     Note: host names are checked, not resolved, so the allowlist is the boundary; resolve and
     pin the address if an allowed domain could ever point inside the network.
     """
+    url = url.strip().replace(" ", "%20")
     parts = _check_url(url, settings.s3_allowed_hosts)
     filename = re.split(r"[\\/]", unquote(parts.path))[-1].strip()
     if not filename:
