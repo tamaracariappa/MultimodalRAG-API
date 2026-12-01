@@ -1,37 +1,53 @@
-"""BullMQ worker: .venv\\Scripts\\python -m app.worker
+"""BullMQ worker service: .venv\\Scripts\\python -m app.worker (under pm2: ecosystem.config.cjs).
 
-Two bullmq.Worker instances on one asyncio loop share one MongoDB client and one AIClient:
+Two bullmq.Worker instances on one asyncio loop share one AIClient:
 
     queue BULLMQ_PDF_QUEUE   ("pdf-embedding") runs jobs named "embed-pdf"
     queue BULLMQ_IMAGE_QUEUE ("image-ocr")     runs jobs named "ocr-image"
 
-Each job runs the HTTP routes' ingest path (app.rag.partner_pipeline.ingest_document) in a
-thread, so the loop keeps renewing BullMQ locks, and always replaces the document's rows. A job
-that can never succeed (wrong name, bad data, a refused file or URL, a missing document) fails
-without retries (UnrecoverableError); anything else fails for BullMQ to retry. SIGINT and
-SIGTERM let running jobs finish, then close both workers and the MongoDB client.
+Each job runs run_job in a thread, so the loop keeps renewing BullMQ locks, in four phases.
+MongoDB is connected only inside a phase that reads or writes it (open_mongo), never while the
+file downloads, parses or waits on OpenAI:
+
+1. start: the documents row must exist and not be deleted; it is marked processing.
+2. work, no connection: download and validate the file, extract it, OCR scanned pages, describe
+   figures, embed the chunks and summarise the document. Every OpenAI call's api_usage row is
+   buffered in memory.
+3. commit: replace the rows and mark the document done, save the summary when it passed its
+   quality gate, write the buffered api_usage rows.
+4. on failure: mark the document skipped (a permanent rejection: BullMQ does not retry) or failed
+   (transient: BullMQ retries), and write the buffered rows. A rate limit marks nothing: the
+   document gets its previous status back and BullMQ retries the job after its backoff.
+
+A job running longer than JOB_TIMEOUT_S is marked failed and not retried. SIGINT and SIGTERM let
+running jobs finish, then close both workers. Startup removes temp files a crashed run left.
 """
 
 import asyncio
 import json
 import logging
 import signal
+import threading
+import time
 from collections.abc import Awaitable, Callable
+from pathlib import Path
 from typing import Any
 
-import certifi
 from bullmq import Job, UnrecoverableError, Worker
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
-from pymongo import MongoClient
 
 from app.config import Settings
-from app.errors import AppError
+from app.errors import AppError, RateLimitExceededError
 from app.rag.openai_client import AIClient
-from app.rag.partner_pipeline import ingest_document, tenant_store
-from app.rag.usage import UsageContext
-from app.schemas import OBJECT_ID_PATTERN
-from app.storage.mongo_store import MongoStore
-from app.storage.partner_store import TENANT_ID_PATTERN, is_permanent_skip
+from app.rag.partner_pipeline import document_summary, embed_partner_chunks, extract_partner_chunks
+from app.rag.usage import UsageContext, append_fallback, save_usage, usage_block
+from app.storage.partner_store import (
+    OBJECT_ID_PATTERN,
+    TENANT_ID_PATTERN,
+    PartnerTenantStore,
+    is_permanent_skip,
+    open_mongo,
+)
 from app.validation.uploads import validate_url
 
 logger = logging.getLogger("app.worker")  # also when run as __main__
@@ -79,32 +95,84 @@ def parse_payload(data: Any) -> BullMQJobPayload:
         raise InvalidJobError(f"Invalid job data: {fields}.") from None
 
 
-def run_job(payload: BullMQJobPayload, job_id: str, *, settings: Settings, mongo: Any, ai: AIClient) -> dict[str, Any]:
-    """The blocking part of a job, run in a thread: download and validate the file, extract,
-    embed and replace the document's rows. Temp files are removed by validate_url and
-    ingest_document, on success and on error."""
-    store = tenant_store(mongo, payload.tenantId, settings)
-    ctx = UsageContext(project_id=payload.tenantId, source_id=payload.documentId, job_id=job_id, client_tag="bullmq")
-    summary = ingest_document(
-        lambda: validate_url(payload.url, settings),
-        document_id=payload.documentId,
-        store=store,
-        ai=ai,
-        settings=settings,
-        ctx=ctx,
-    )
+def run_job(
+    payload: BullMQJobPayload, job_id: str, *, settings: Settings, ai: AIClient, cancelled: threading.Event
+) -> dict[str, Any]:
+    """The blocking part of a job, run in a thread: phases 1-4 above. `cancelled` is set once
+    the job has timed out; the work then ends before committing. Temp files are removed by
+    validate_url and here, on success and on error."""
+    tenant_id, document_id = payload.tenantId, payload.documentId
+    ctx = UsageContext(tenant_id=tenant_id, document_id=document_id, job_id=job_id, client_tag="bullmq")
+    with open_mongo(settings) as client:
+        previous = PartnerTenantStore(client, tenant_id, settings).start(document_id)
+    try:
+        upload = validate_url(payload.url, settings)
+        try:
+            result = extract_partner_chunks(upload.path, upload.filename, upload.file_type, settings=settings, ai=ai, ctx=ctx)
+        finally:
+            upload.path.unlink(missing_ok=True)
+        if not result.chunks:
+            raise AppError(400, "empty_extraction", "No text, table or figure could be extracted from the file.")
+        docs = embed_partner_chunks(result.chunks, document_id=document_id, ai=ai, ctx=ctx)
+        summary = document_summary(result.chunks, ai=ai, ctx=ctx)
+        if cancelled.is_set():
+            raise _timed_out(settings)
+        with open_mongo(settings) as client:
+            store = PartnerTenantStore(client, tenant_id, settings)
+            store.commit_embeddings(document_id, docs)
+            summary_saved = summary is not None and _save_summary(store, document_id, summary)
+            save_usage(ctx.records, store.insert_usage, settings.usage_fallback_path)
+    except Exception as exc:
+        _record_failure(settings, tenant_id, document_id, exc, previous, ctx.records)
+        raise
     return {
-        "documentId": summary.document_id,
-        "tenantId": summary.tenant_id,
-        "chunksCreated": summary.chunks_created,
-        "counts": summary.counts,
-        "usage": summary.usage,
+        "documentId": document_id,
+        "tenantId": tenant_id,
+        "chunksCreated": len(docs),
+        "summarySaved": summary_saved,
+        "counts": result.counts,
+        "usage": usage_block(ctx.records),
     }
 
 
-def make_processor(
-    queue: str, *, settings: Settings, mongo: Any, ai: AIClient
-) -> Callable[[Job, str], Awaitable[dict[str, Any]]]:
+def _save_summary(store: PartnerTenantStore, document_id: str, summary: str) -> bool:
+    """Best effort: the rows are committed and the document is done whatever happens here."""
+    try:
+        store.save_summary(document_id, summary)
+    except Exception as exc:
+        logger.warning("Document %s: summary not saved (%s)", document_id, type(exc).__name__)
+        return False
+    return True
+
+
+def _record_failure(
+    settings: Settings, tenant_id: str, document_id: str, exc: Exception, previous: dict[str, Any], records: list[dict[str, Any]]
+) -> None:
+    """Phase 4, never raising: a database that is down as well must not hide the job's error, and
+    the buffered rows then go to USAGE_FALLBACK_PATH."""
+    try:
+        with open_mongo(settings) as client:
+            store = PartnerTenantStore(client, tenant_id, settings)
+            try:
+                if isinstance(exc, RateLimitExceededError):
+                    store.restore_status(document_id, previous)
+                elif is_permanent_skip(exc):
+                    store.mark_skipped(document_id, exc.code)
+                else:
+                    store.mark_failed(document_id)
+            except Exception:
+                logger.exception("Document %s: could not record the job's outcome", document_id)
+            save_usage(records, store.insert_usage, settings.usage_fallback_path)
+    except Exception:
+        logger.exception("Document %s: MongoDB was unreachable after the job failed", document_id)
+        append_fallback(records, settings.usage_fallback_path)
+
+
+def _timed_out(settings: Settings) -> AppError:
+    return AppError(500, "job_timeout", f"The job ran longer than JOB_TIMEOUT_S ({settings.job_timeout_s:g} s).")
+
+
+def make_processor(queue: str, *, settings: Settings, ai: AIClient) -> Callable[[Job, str], Awaitable[dict[str, Any]]]:
     """The bullmq processor of one queue."""
     expected = job_names(settings)[queue]
 
@@ -122,57 +190,72 @@ def make_processor(
             "building": payload.building is not None,
         }
         _log("start", fields)
+        cancelled = threading.Event()
+        work = asyncio.to_thread(run_job, payload, str(job.id), settings=settings, ai=ai, cancelled=cancelled)
         try:
-            result = await asyncio.to_thread(run_job, payload, str(job.id), settings=settings, mongo=mongo, ai=ai)
+            result = await asyncio.wait_for(work, timeout=settings.job_timeout_s)
+        except TimeoutError:
+            # A thread cannot be killed: it stops before committing and writes its usage when it ends.
+            cancelled.set()
+            error = _timed_out(settings)
+            _log("timeout", fields | {"error": error.code}, logging.ERROR)
+            await asyncio.to_thread(_record_failure, settings, payload.tenantId, payload.documentId, error, {}, [])
+            raise UnrecoverableError(f"{error.code}: {error.detail}") from None
         except AppError as exc:
             # BullMQ keeps the failure's traceback in Redis: only our own message goes there, never
-            # the SDK, HTTP or database error behind it (the api_usage ledger has those, redacted).
+            # the SDK, HTTP or database error behind it.
             _log("fail", fields | {"error": exc.code}, logging.WARNING)
             if is_permanent_skip(exc):
                 raise UnrecoverableError(f"{exc.code}: {exc.detail}") from None
-            raise exc from None
+            raise exc from None  # transient, rate limits included: BullMQ retries after its backoff
         except Exception as exc:
             _log("fail", fields | {"error": type(exc).__name__}, logging.ERROR, exc_info=exc)  # a bug: full traceback
             raise
-        _log("complete", fields | {"chunksCreated": result["chunksCreated"]})
+        _log("complete", fields | {"chunksCreated": result["chunksCreated"], "summarySaved": result["summarySaved"]})
         return result
 
     return process
 
 
-async def main(
-    settings: Settings | None = None,
-    *,
-    mongo_client: Any = None,
-    openai_client: Any = None,
-    stop: asyncio.Event | None = None,
-) -> None:
-    """Run both workers until SIGINT, SIGTERM or `stop`; the keyword arguments are test seams."""
+def sweep_temp_files(upload_dir: Path, older_than_s: float) -> int:
+    """Delete what a crashed run left in <upload_dir>/.tmp/ and return how many files went. Only
+    files older than `older_than_s` (JOB_TIMEOUT_S): a younger one may belong to a running job of
+    another worker process sharing the folder."""
+    cutoff = time.time() - older_than_s
+    removed = 0
+    for path in (upload_dir / ".tmp").glob("*"):
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError as exc:  # gone meanwhile, or still open on Windows
+            logger.warning("Temp file %s not removed (%s)", path.name, type(exc).__name__)
+    return removed
+
+
+async def main(settings: Settings | None = None, *, openai_client: Any = None, stop: asyncio.Event | None = None) -> None:
+    """Run both workers until SIGINT, SIGTERM or `stop`; the keyword arguments are test seams.
+    No MongoDB connection is opened here: each job phase opens and closes its own."""
     settings = settings or Settings()
     logging.basicConfig(level=settings.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    mongo = mongo_client or MongoClient(
-        settings.mongodb_uri,
-        tlsCAFile=certifi.where(),
-        serverSelectionTimeoutMS=5000,
-        appname="multimodal-rag-worker",
-        tz_aware=True,
-    )
+    removed = sweep_temp_files(settings.upload_dir, settings.job_timeout_s)
+    if removed:
+        logger.info("Removed %s temp file(s) left by an earlier run", removed)
+    ai = AIClient(settings, openai_client)
     stop = stop or asyncio.Event()
     workers: list[Worker] = []
     try:
-        ledger = MongoStore(mongo[settings.mongodb_db])
-        ledger.ping()  # fail fast: without MongoDB every job would fail
-        ai = AIClient(settings, ledger, openai_client)
         _install_signal_handlers(stop)
-        options = worker_options(settings)
-        workers = [Worker(queue, make_processor(queue, settings=settings, mongo=mongo, ai=ai), options) for queue in job_names(settings)]
+        for queue in job_names(settings):
+            workers.append(Worker(queue, make_processor(queue, settings=settings, ai=ai), worker_options(settings)))
         logger.info(
-            "Listening on %s at redis %s:%s (prefix %s, concurrency %s per queue)",
+            "Listening on %s at redis %s:%s (prefix %s, concurrency %s per queue, job timeout %ss)",
             ", ".join(job_names(settings)),
             settings.redis_host,
             settings.redis_port,
             settings.bullmq_prefix,
             settings.bullmq_concurrency,
+            f"{settings.job_timeout_s:g}",
         )
         await stop.wait()
         logger.info("Shutting down: waiting for running jobs")
@@ -180,8 +263,6 @@ async def main(
         for outcome in await asyncio.gather(*(worker.close() for worker in workers), return_exceptions=True):
             if isinstance(outcome, BaseException):
                 logger.error("A worker did not close cleanly: %s", type(outcome).__name__)
-        if mongo_client is None:
-            mongo.close()
 
 
 def _install_signal_handlers(stop: asyncio.Event) -> None:

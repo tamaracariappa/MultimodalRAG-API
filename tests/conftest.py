@@ -1,18 +1,14 @@
 """Offline guard (PLAN.md §6.0): settings never read .env, sockets cannot leave the machine,
 MongoDB is mongomock in-process and OpenAI is FakeOpenAI."""
 
-import contextlib
 import socket
-from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
 import mongomock
 import pytest
-from fastapi.testclient import TestClient
 
-from app.main import create_app
-from factories import TEST_DB, make_settings
+from factories import TEST_DB
 from fake_openai import FakeOpenAI
 
 LOCAL_HOSTS = {"localhost", "127.0.0.1", "::1"}
@@ -26,7 +22,7 @@ def _require_local(host: object) -> None:
 @pytest.fixture(autouse=True)
 def no_network(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
     if request.node.get_closest_marker("live"):
-        return  # opt-in live tests (RUN_LIVE=1) call OpenAI and Atlas on purpose
+        return  # opt-in live tests (RUN_LIVE=1) call OpenAI on purpose
     real_connect = socket.socket.connect
     real_create_connection = socket.create_connection
 
@@ -61,21 +57,3 @@ def db(mongo: mongomock.MongoClient) -> mongomock.Database:
 @pytest.fixture
 def fake_openai() -> FakeOpenAI:
     return FakeOpenAI()
-
-
-@pytest.fixture
-def make_client(upload_dir: Path, mongo: mongomock.MongoClient, fake_openai: FakeOpenAI) -> Iterator[Callable[..., TestClient]]:
-    """Build TestClients with setting overrides; each runs the real lifespan against the shared mongomock."""
-    with contextlib.ExitStack() as stack:
-
-        def build(*, raise_server_exceptions: bool = True, **overrides: Any) -> TestClient:
-            settings = make_settings(upload_dir, **overrides)
-            app = create_app(settings, mongo_client=mongo, openai_client=fake_openai)
-            return stack.enter_context(TestClient(app, raise_server_exceptions=raise_server_exceptions))
-
-        yield build
-
-
-@pytest.fixture
-def client(make_client: Callable[..., TestClient]) -> TestClient:
-    return make_client()

@@ -1,12 +1,14 @@
-"""Partner plugin (app/rag/partner_pipeline.py): flat chunking, embedding rows, Extended JSON and
-the export CLI. The ingest_document path itself is covered by tests/test_documents_api.py and
-tests/test_worker.py. Offline: FakeOpenAI, mongomock and httpx.MockTransport."""
+"""Partner plugin (app/rag/partner_pipeline.py): flat chunking, embedding rows, the document
+summary and its quality gate, Extended JSON and the export CLI. A job's phases are covered by
+tests/test_worker.py. Offline: FakeOpenAI and httpx.MockTransport; nothing touches MongoDB."""
 
 import json
+import logging
 import re
 from datetime import UTC, datetime, timedelta, timezone
 
 import httpx
+import openai
 import pytest
 from bson import ObjectId, json_util
 
@@ -14,16 +16,14 @@ from app.extractors.base import ExtractedTable, ExtractedText, FigureCandidate
 from app.rag import partner_pipeline as pp
 from app.rag.openai_client import AIClient
 from app.rag.usage import UsageContext
-from app.storage.mongo_store import MongoStore
-from app.storage.partner_store import PartnerTenantStore
-from factories import TEST_DB, hybrid_pdf_bytes, make_settings, report_pdf_bytes
-from fake_openai import FakeOpenAI, embed_inputs, embedding_response, text_response
+from factories import hybrid_pdf_bytes, make_settings, report_pdf_bytes
+from fake_openai import SUMMARY, FakeOpenAI, chat_response, embed_inputs, embedding_response, status_error, text_response
 from scripts import export_partner_json as cli
 
 DOC_ID = "6650f0c2e4b0a1b2c3d4e5f6"
 ROW_KEYS = ["_id", "documentId", "chunkNumber", "chunkData", "chunkEmbedding", "__v", "createdAt", "updatedAt"]
 DATE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z")
-NO_OCR = {"detected": 0, "transcribed": 0, "cached": 0, "skipped_cap": 0, "failed": 0}
+NO_OCR = {"detected": 0, "transcribed": 0, "skipped_cap": 0, "failed": 0}
 
 
 @pytest.fixture
@@ -105,19 +105,17 @@ def test_chunks_follow_the_page_then_text_table_figure():
 # --- extract_partner_chunks ---
 
 
-def test_extraction_summarises_figures_and_reuses_the_tenant_cache(report, settings, mongo):
-    store = PartnerTenantStore(mongo, "acme", db_name=TEST_DB)
-    ledger = MongoStore(mongo[TEST_DB])
+def test_extraction_summarises_figures_without_any_cache(report, settings):
     fake = FakeOpenAI(text_response("A gray checkerboard."), text_response("Four blue bars."))
-    run = {"settings": settings, "ctx": UsageContext(), "cache_store": store}
+    ctx = UsageContext()
 
-    result = pp.extract_partner_chunks(report, "report.pdf", "pdf", ai=AIClient(settings, ledger, fake), **run)
+    result = pp.extract_partner_chunks(report, "report.pdf", "pdf", settings=settings, ai=AIClient(settings, fake), ctx=ctx)
 
     assert result.counts == {
         "units": 2,
         "chunks": 5,
         "by_type": {"text": 2, "table": 1, "figure": 2},
-        "figures": {"candidates": 3, "skipped": 1, "summarized": 2, "cached": 0, "pending": 0, "failed": 0},
+        "figures": {"candidates": 3, "skipped": 1, "summarized": 2, "pending": 0, "failed": 0},
         "ocr": NO_OCR,
     }
     assert (result.skips["by_reason"], result.warnings) == ({"inside_table_or_image": 1}, [])
@@ -127,15 +125,12 @@ def test_extraction_summarises_figures_and_reuses_the_tenant_cache(report, setti
         "Figure (page 2): A gray checkerboard.",
         "Figure (page 2): Four blue bars.",
     }
-
-    again = pp.extract_partner_chunks(report, "report.pdf", "pdf", ai=AIClient(settings, ledger, FakeOpenAI()), **run)
-    assert again.counts["figures"]["cached"] == 2  # no vision call the second time
-    assert [chunk.chunk_data for chunk in again.chunks] == [chunk.chunk_data for chunk in result.chunks]
+    assert [row["operation"] for row in ctx.records] == ["vision_summary", "vision_summary"]
 
 
-def test_without_a_cache_or_vision_budget_figures_keep_their_captions(report, settings, db):
+def test_without_a_vision_budget_figures_keep_their_captions(report, settings):
     fake = FakeOpenAI()
-    ai = AIClient(settings, MongoStore(db), fake)
+    ai = AIClient(settings, fake)
     result = pp.extract_partner_chunks(
         report, "report.pdf", "pdf", settings=settings, ai=ai, ctx=UsageContext(), max_vision_calls=0
     )
@@ -144,12 +139,22 @@ def test_without_a_cache_or_vision_budget_figures_keep_their_captions(report, se
     assert fake.calls == []
 
 
+def test_a_failed_figure_summary_warns_and_keeps_the_figure_by_its_caption(report, settings):
+    fake = FakeOpenAI(status_error(openai.InternalServerError, 500, "Boom."), text_response("Four blue bars."))
+    ctx = UsageContext()
+    result = pp.extract_partner_chunks(report, "report.pdf", "pdf", settings=settings, ai=AIClient(settings, fake), ctx=ctx)
+    assert result.counts["figures"] | {"candidates": 0} == {"candidates": 0, "skipped": 1, "summarized": 1, "pending": 0, "failed": 1}
+    assert result.warnings == ["A figure on page 2 could not be summarised (UpstreamUnavailableError); it is indexed by its caption."]
+    assert sum(chunk.chunk_data.startswith("Figure (page 2): Caption: ") for chunk in result.chunks) == 1
+    assert [row["status"] for row in ctx.records] == ["error", "success"]
+
+
 @pytest.mark.parametrize(("max_ocr_pages", "outcome"), [(None, "transcribed"), (0, "skipped_cap")])
-def test_scanned_pages_become_text_chunks(tmp_path, settings, db, max_ocr_pages, outcome):
+def test_scanned_pages_become_text_chunks(tmp_path, settings, max_ocr_pages, outcome):
     path = tmp_path / "scan.pdf"
     path.write_bytes(hybrid_pdf_bytes())
     fake = FakeOpenAI(text_response("Scanned words."))
-    ai = AIClient(settings, MongoStore(db), fake)
+    ai = AIClient(settings, fake)
     result = pp.extract_partner_chunks(
         path, "scan.pdf", "pdf", settings=settings, ai=ai, ctx=UsageContext(), max_ocr_pages=max_ocr_pages
     )
@@ -164,15 +169,76 @@ def test_scanned_pages_become_text_chunks(tmp_path, settings, db, max_ocr_pages,
         assert result.warnings == ["1 scanned page(s) were not transcribed: the OCR cap is 0 pages per ingest."]
 
 
+# --- the document summary ---
+
+
+def test_the_summary_reads_every_chunk_in_order(settings):
+    fake = FakeOpenAI(chat_response(f" {SUMMARY} "))
+    chunks = [pp.PartnerChunk(n, f"chunk {n}", "text", 1, {"page": 1}) for n in range(3)]
+    ctx = UsageContext(document_id=DOC_ID)
+    assert pp.document_summary(chunks, ai=AIClient(settings, fake), ctx=ctx) == SUMMARY
+    assert fake.calls[0][1]["messages"][1]["content"].endswith("Document content:\nchunk 0\n\nchunk 1\n\nchunk 2")
+    assert [row["operation"] for row in ctx.records] == ["summary"]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        "I couldn't find enough content to summarize.",
+        "I couldn\u2019t find any text in this document.",
+        "Could not find a document to summarise.",
+        "There is NO INFORMATION in the document.",
+        "Insufficient text to produce a summary.",
+        "Insufficient content.",
+    ],
+    ids=["couldnt-find", "curly-apostrophe", "could-not-find", "no-information", "insufficient-text", "insufficient-content"],
+)
+def test_a_short_refusal_is_not_a_summary(settings, answer, caplog):
+    chunks = [pp.PartnerChunk(0, "chunk", "text", 1, {"page": 1})]
+    with caplog.at_level(logging.WARNING, logger="app.rag.partner_pipeline"):
+        assert pp.document_summary(chunks, ai=AIClient(settings, FakeOpenAI(chat_response(answer))), ctx=UsageContext()) is None
+    assert "empty or a refusal" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("summary", "usable"),
+    [
+        ("", False),
+        ("   \n ", False),
+        ("No information was found about pricing.", False),
+        ("Revenue grew 4% in Europe.", True),
+        ("A safety manual. " + "It lists fire exits and no information about parking is left out. " * 2, True),
+    ],
+    ids=["empty", "blank", "short-refusal", "short-and-real", "long-mentions-a-phrase"],
+)
+def test_usable_summary(summary, usable):
+    assert pp.usable_summary(summary) is usable
+
+
+@pytest.mark.parametrize(
+    "error",
+    [status_error(openai.RateLimitError, 429), status_error(openai.InternalServerError, 500, "Boom.")],
+    ids=["rate-limited", "server-error"],
+)
+def test_a_failed_summary_call_is_logged_and_never_raised(settings, error, caplog):
+    chunks = [pp.PartnerChunk(0, "chunk", "text", 1, {"page": 1})]
+    ctx = UsageContext(document_id=DOC_ID)
+    with caplog.at_level(logging.WARNING, logger="app.rag.partner_pipeline"):
+        assert pp.document_summary(chunks, ai=AIClient(settings, FakeOpenAI(error)), ctx=ctx) is None
+    assert f"Document {DOC_ID}: no summary" in caplog.text
+    assert [row["status"] for row in ctx.records] == ["error"]  # the failed call is still on the ledger
+
+
 # --- embedding rows ---
 
 
-def test_rows_have_the_partner_shape_and_bill_the_small_model(settings, db):
+def test_rows_have_the_partner_shape_and_bill_the_small_model(settings):
     fake = FakeOpenAI(embedding_response(128, prompt_tokens=1_000), embedding_response(2, prompt_tokens=50))
-    ai = AIClient(settings, MongoStore(db), fake)
+    ai = AIClient(settings, fake)
     chunks = [pp.PartnerChunk(n, f"chunk {n}", "text", 1, {"page": 1}) for n in range(130)]
+    ctx = UsageContext()
 
-    docs = pp.embed_partner_chunks(chunks, document_id=DOC_ID, ai=ai, ctx=UsageContext())
+    docs = pp.embed_partner_chunks(chunks, document_id=DOC_ID, ai=ai, ctx=ctx)
 
     assert [len(kwargs["input"]) for _, kwargs in fake.calls] == [128, 2]
     assert {(kwargs["model"], kwargs["dimensions"]) for _, kwargs in fake.calls} == {("text-embedding-3-small", 1536)}
@@ -186,7 +252,7 @@ def test_rows_have_the_partner_shape_and_bill_the_small_model(settings, db):
     assert first["createdAt"] == first["updatedAt"]
     assert first["createdAt"].tzinfo is UTC and first["createdAt"].microsecond % 1000 == 0
     # $0.02 per 1M input tokens: 1,000 and 50 tokens
-    assert sorted(row["estimated_cost_usd"] for row in db.api_usage.find()) == [0.000001, 0.00002]
+    assert sorted(row["estimated_cost_usd"] for row in ctx.records) == [0.000001, 0.00002]
     assert pp.embed_partner_chunks([], document_id=DOC_ID, ai=ai, ctx=UsageContext()) == []
 
 
@@ -253,8 +319,8 @@ def test_cli_exports_offline_and_logs_usage_to_the_jsonl_fallback(tmp_path, repo
     printed = capsys.readouterr().out
     for line in (
         "Chunks: 5 (text 2, table 1, figure 2)",
-        "OCR pages: detected 0, transcribed 0, cached 0, skipped_cap 0, failed 0",
-        "Figures: candidates 3, skipped 1, summarized 2, cached 0, pending 0, failed 0",
+        "OCR pages: detected 0, transcribed 0, skipped_cap 0, failed 0",
+        "Figures: candidates 3, skipped 1, summarized 2, pending 0, failed 0",
         "Figure skips: inside_table_or_image 1",
         "OpenAI: 3 calls (embedding 1, vision_summary 2), 18,110 tokens, $0.029197",
         f"Wrote 5 rows to {out}",
@@ -265,7 +331,7 @@ def test_cli_exports_offline_and_logs_usage_to_the_jsonl_fallback(tmp_path, repo
     assert list((settings.upload_dir / ".tmp").iterdir()) == []  # the validated copy is gone
 
 
-def test_cli_with_atlas_fetches_a_url_and_writes_only_inside_the_configured_db(tmp_path, settings, mongo, capsys):
+def test_cli_fetches_a_url_and_stamps_the_tenant_on_its_usage(tmp_path, settings, capsys):
     content = report_pdf_bytes()
 
     def s3(request):
@@ -277,21 +343,25 @@ def test_cli_with_atlas_fetches_a_url_and_writes_only_inside_the_configured_db(t
     fake = FakeOpenAI(text_response("One."), text_response("Two."), embed_inputs)
     code = export(
         "https://bucket.s3.amazonaws.com/reports/Q3%20report.pdf",
-        "--document-id", "doc-7", "--out", out, "--tenant-id", "acme",
-        "--use-atlas", "--write-db", "--include-meta",
-        settings=settings, openai_client=fake, mongo_client=mongo, http_client=httpx.Client(transport=httpx.MockTransport(s3)),
+        "--document-id", "doc-7", "--out", out, "--tenant-id", "acme", "--include-meta",
+        settings=settings, openai_client=fake, http_client=httpx.Client(transport=httpx.MockTransport(s3)),
     )  # fmt: skip
 
     assert code == 0
-    assert mongo.list_database_names() == [TEST_DB]  # MONGODB_DB only: no tenant database
-    db = mongo[TEST_DB]
-    stored = list(db.document_vector_embeddings.find().sort("chunkNumber", 1))
-    assert [(row["documentId"], row["chunkNumber"]) for row in stored] == [("doc-7", n) for n in range(5)]
-    assert (stored[0]["content_type"], stored[0]["locator"]) == ("text", {"page": 1})
-    assert db.api_usage.count_documents({"project_id": "acme"}) == 3
-    assert db.figure_summaries.count_documents({"_id": {"$regex": "^acme:"}}) == 2
-    assert json.loads(out.read_text(encoding="utf-8"))[0]["page"] == 1
+    rows = json.loads(out.read_text(encoding="utf-8"))
+    assert [(row["documentId"], row["chunkNumber"]) for row in rows] == [("doc-7", n) for n in range(5)]
+    assert (rows[0]["content_type"], rows[0]["locator"], rows[0]["page"]) == ("text", {"page": 1}, 1)
+    ledger = [json_util.loads(line) for line in settings.usage_fallback_path.read_text(encoding="utf-8").splitlines()]
+    assert {(row["tenantId"], row["documentId"]) for row in ledger} == {("acme", "doc-7")}
     assert list((settings.upload_dir / ".tmp").iterdir()) == []  # download and validated copy both removed
+
+
+def test_cli_logs_the_usage_of_a_run_that_fails_midway(report, settings, tmp_path, capsys):
+    fake = FakeOpenAI(text_response("One."), text_response("Two."), status_error(openai.InternalServerError, 500, "Boom."))
+    assert export(report, "--document-id", "d", "--out", tmp_path / "o.json", settings=settings, openai_client=fake) == 1
+    assert "error: upstream_unavailable: " in capsys.readouterr().err
+    ledger = [json_util.loads(line) for line in settings.usage_fallback_path.read_text(encoding="utf-8").splitlines()]
+    assert [row["status"] for row in ledger] == ["success", "success", "error"]
 
 
 def test_cli_no_embed_makes_no_paid_call(tmp_path, report, settings, capsys):
@@ -318,8 +388,8 @@ def test_cli_reports_refused_inputs(tmp_path, settings, capsys):
 
 @pytest.mark.parametrize(
     "flags",
-    [["--write-db"], ["--use-atlas", "--write-db", "--no-embed"], ["--max-vision-calls", "-1"]],
-    ids=["write-db-needs-atlas", "write-db-needs-embeddings", "negative-cap"],
+    [["--max-vision-calls", "-1"], ["--use-atlas"], ["--write-db"]],
+    ids=["negative-cap", "no-atlas-mode", "no-db-writes"],
 )
 def test_cli_rejects_inconsistent_flags(settings, flags):
     with pytest.raises(SystemExit) as exited:

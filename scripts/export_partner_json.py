@@ -3,11 +3,9 @@
     .venv\\Scripts\\python.exe -m scripts.export_partner_json report.pdf --document-id 6650f0c2e4b0a1b2c3d4e5f6 --out exports/report.json
 
 The input is a local .pdf, .docx, .pptx, .xlsx, .png, .jpg, .jpeg or .webp file, or a public
-https URL (S3_ALLOWED_HOSTS), validated like an upload. Without --use-atlas nothing touches
-MongoDB: api_usage rows are appended to USAGE_FALLBACK_PATH (replay them with mongoimport) and
-figure summaries are not cached. --use-atlas uses MONGODB_URI and MONGODB_DB only, for api_usage
-and figure_summaries; --write-db also replaces this document's rows in
-MONGODB_DB.document_vector_embeddings. No other database is ever created.
+https URL (S3_ALLOWED_HOSTS), validated like a job's file. Nothing touches MongoDB: the run's
+api_usage rows are appended to USAGE_FALLBACK_PATH (replay them into
+DOCUMENTATION_<tenantId>.api_usage with mongoimport).
 """
 
 import argparse
@@ -15,10 +13,6 @@ import sys
 from collections import Counter
 from pathlib import Path
 from typing import Any
-
-import certifi
-from bson import json_util
-from pymongo import MongoClient
 
 from app.config import Settings
 from app.errors import AppError
@@ -30,50 +24,18 @@ from app.rag.partner_pipeline import (
     partner_docs,
     to_partner_extended_json,
 )
-from app.rag.usage import UsageContext
-from app.storage.mongo_store import MongoStore
-from app.storage.partner_store import PartnerTenantStore
+from app.rag.usage import UsageContext, append_fallback
 from app.validation.uploads import ValidatedUpload, validate_upload, validate_url
 
 
-class JsonlLedger:
-    """AIClient's ledger sink without MongoDB: one Extended JSON line per api_usage row."""
-
-    def __init__(self, path: Path) -> None:
-        self.path = path
-
-    def insert_usage(self, record: dict[str, Any]) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        with self.path.open("a", encoding="utf-8") as file:
-            file.write(json_util.dumps(record) + "\n")
-
-
 def main(
-    argv: list[str] | None = None,
-    *,
-    settings: Settings | None = None,
-    openai_client: Any = None,
-    mongo_client: Any = None,
-    http_client: Any = None,
+    argv: list[str] | None = None, *, settings: Settings | None = None, openai_client: Any = None, http_client: Any = None
 ) -> int:
     """Run the export and return the exit code; the keyword arguments are test seams."""
-    parser = _parser()
-    args = parser.parse_args(argv)
-    if args.write_db and not args.use_atlas:
-        parser.error("--write-db needs --use-atlas")
-    if args.write_db and args.no_embed:
-        parser.error("--write-db needs embeddings; drop --no-embed")
+    args = _parser().parse_args(argv)
     settings = settings or Settings()
-    store = None
-    ledger: Any = JsonlLedger(settings.usage_fallback_path)
-    if args.use_atlas:
-        mongo = mongo_client or MongoClient(
-            settings.mongodb_uri, tlsCAFile=certifi.where(), serverSelectionTimeoutMS=5000, tz_aware=True
-        )
-        store = PartnerTenantStore(mongo, args.tenant_id, db_name=settings.mongodb_db)
-        ledger = MongoStore(mongo[settings.mongodb_db])
-    ai = AIClient(settings, ledger, openai_client)
-    ctx = UsageContext(project_id=args.tenant_id, source_id=args.document_id, client_tag="partner-export")
+    ai = AIClient(settings, openai_client)
+    ctx = UsageContext(tenant_id=args.tenant_id, document_id=args.document_id, client_tag="partner-export")
     try:
         upload = _validated(args.input, settings, http_client)
         try:
@@ -84,7 +46,6 @@ def main(
                 settings=settings,
                 ai=ai,
                 ctx=ctx,
-                cache_store=store,
                 max_vision_calls=args.max_vision_calls,
             )
         finally:
@@ -102,10 +63,8 @@ def main(
     except OSError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    if args.write_db:
-        store.embeddings.delete_many({"documentId": args.document_id})
-        if docs:
-            store.embeddings.insert_many(docs)
+    finally:
+        append_fallback(ctx.records, settings.usage_fallback_path)  # paid calls are logged, success or not
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(to_partner_extended_json(docs), encoding="utf-8")
     print(_report(result, ctx, len(docs), args.out))
@@ -117,11 +76,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("input", help="local file path or public https URL")
     parser.add_argument("--document-id", required=True, help="stored as documentId (a string)")
     parser.add_argument("--out", type=Path, required=True, help="JSON file to write, e.g. exports/report.json")
-    parser.add_argument("--tenant-id", default="TAMARA", help="figure_summaries namespace and ledger project_id")
+    parser.add_argument("--tenant-id", default="TAMARA", help="tenantId stamped on the api_usage rows")
     parser.add_argument("--include-meta", action="store_true", help="add content_type, page and locator to each row")
     parser.add_argument("--no-embed", action="store_true", help="skip the embeddings call; chunkEmbedding is []")
-    parser.add_argument("--use-atlas", action="store_true", help="api_usage and figure_summaries in MONGODB_DB")
-    parser.add_argument("--write-db", action="store_true", help="also replace the rows in document_vector_embeddings")
     parser.add_argument("--max-vision-calls", type=_cap, default=None, help="default MAX_VISION_CALLS_PER_INGEST")
     return parser
 
@@ -134,7 +91,7 @@ def _cap(value: str) -> int:
 
 
 def _validated(source: str, settings: Settings, http_client: Any) -> ValidatedUpload:
-    """The input checked like an upload, as a temp file the caller deletes."""
+    """The input checked like a job's file, as a temp file the caller deletes."""
     if "://" in source:
         return validate_url(source, settings, http_client=http_client)
     with open(source, "rb") as stream:

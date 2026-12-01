@@ -52,7 +52,7 @@ def media_figures(placements: list[Placement]) -> tuple[list[FigureCandidate], l
         elif key in seen:
             reason, area = "duplicate", 0.0
         else:
-            reason, area = _inspect(placement.data)
+            reason, area = inspect_picture(placement.data)
         seen.add(key)
         if reason:
             skipped.append(Skip(placement.unit, "media", reason, ()))
@@ -72,8 +72,9 @@ def render_figure(path: Path, figure_locator: dict[str, Any]) -> bytes:
         return archive.read(member)
 
 
-def _inspect(data: bytes) -> tuple[str | None, float]:
-    """Why a picture is not a figure (None when it may be one) and its area in pixels."""
+def inspect_picture(data: bytes) -> tuple[str | None, float]:
+    """Why a picture is not a figure (None when it may be one) and its area in pixels; also the
+    gate for standalone image files (app/extractors/image.py)."""
     try:
         with Image.open(io.BytesIO(data)) as image:
             width, height = image.size

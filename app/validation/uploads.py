@@ -1,9 +1,9 @@
-"""Upload validation (PLAN.md §5.1): ordered checks, first failure wins, every rejection a 400.
+"""File validation (PLAN.md §5.1): ordered checks, first failure wins, every rejection a 400.
 
-Step 0 (body-size guard) lives in app.main and step 1 (form fields) in the route signature.
-validate_upload runs the rest on a temp copy: file name, extension, size, magic bytes, the
-optional ClamAV scan (before any parser touches the bytes), structure (pages, archive size,
-image decoding) and active content (PDF actions, OOXML macros, zip-slip names, XML DTDs).
+validate_url downloads a job's file; validate_upload checks a temp copy: file name, extension,
+size, magic bytes, the optional ClamAV scan (before any parser touches the bytes), structure
+(pages, archive size, image decoding) and active content (PDF actions, OOXML macros, zip-slip
+names, XML DTDs).
 """
 
 import hashlib

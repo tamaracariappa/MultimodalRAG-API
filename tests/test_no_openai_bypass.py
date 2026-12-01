@@ -1,5 +1,6 @@
 """No bypass: only app/rag/openai_client.py imports openai, AIClient offers exactly embed,
-summarize_figure and ocr_page, and each of them (and _call) requires a keyword-only UsageContext."""
+summarize_figure, ocr_page and summarize_document, and each of them (and _call) requires a
+keyword-only UsageContext."""
 
 import ast
 import inspect
@@ -35,7 +36,7 @@ def test_every_ai_call_requires_a_keyword_only_ctx():
         for name, method in inspect.getmembers(AIClient, inspect.isfunction)
         if not name.startswith("_") or name == "_call"
     }
-    assert set(methods) == {"embed", "summarize_figure", "ocr_page", "_call"}
+    assert set(methods) == {"embed", "summarize_figure", "ocr_page", "summarize_document", "_call"}
     for name, method in methods.items():
         ctx = inspect.signature(method).parameters["ctx"]
         assert ctx.kind is inspect.Parameter.KEYWORD_ONLY, name

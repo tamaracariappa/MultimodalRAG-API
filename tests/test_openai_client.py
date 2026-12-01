@@ -1,21 +1,19 @@
-"""AIClient: request shapes, exactly one ledger row per call, error mapping (500) and the JSONL
-fallback. FakeOpenAI answers every call; nothing leaves the machine."""
-
-import logging
+"""AIClient: request shapes, exactly one buffered ledger row per call, error mapping (429 vs the
+rest) and the document summary. FakeOpenAI answers every call; nothing leaves the machine."""
 
 import openai
 import pytest
-from bson import json_util
-from pymongo.errors import ServerSelectionTimeoutError
 
-from app.errors import UpstreamUnavailableError
-from app.rag.openai_client import VISION_PROMPT, AIClient
+from app.errors import RateLimitExceededError, UpstreamUnavailableError
+from app.rag.openai_client import SUMMARY_PROMPT, SUMMARY_SYSTEM, VISION_PROMPT, AIClient
 from app.rag.usage import USAGE_TOKEN_FIELDS, UsageContext
-from app.storage.mongo_store import MongoStore
 from factories import make_settings
 from fake_openai import (
+    SUMMARY,
+    SUMMARY_SNAPSHOT,
     VISION_SNAPSHOT,
     FakeOpenAI,
+    chat_response,
     embedding_response,
     response_usage,
     status_error,
@@ -23,18 +21,33 @@ from fake_openai import (
     timeout_error,
 )
 
-ATTRIBUTION = {"project_id": "acme", "source_id": "doc-1", "request_id": "b7e04c1f", "job_id": "9b2d4e6f", "client_tag": "pytest"}
+CONTEXT = {"tenant_id": "acme", "document_id": "doc-1", "job_id": "9b2d4e6f", "client_tag": "pytest"}
+ATTRIBUTION = {"tenantId": "acme", "documentId": "doc-1", "job_id": "9b2d4e6f", "client_tag": "pytest"}
 SUCCESS = {"status": "success", "error_type": None, "http_status": None, "error_message": None}
 WORKED_EXAMPLE = {"input_tokens": 7421, "cached_input_tokens": 1024, "output_tokens": 1630, "reasoning_tokens": 1102, "total_tokens": 9051}
 WORKED_EXAMPLE_COST = 0.0145982  # gpt-6.1-terra: 6,397 x 1.00 + 1,024 x 0.05 + 1,630 x 5.00 per 1M
+# Every api_usage row carries at least these (the partner's cost tracking reads them).
+REQUIRED_FIELDS = {
+    "tenantId",
+    "documentId",
+    "model",
+    "input_tokens",
+    "output_tokens",
+    "total_tokens",
+    "date",
+    "operation",
+    "estimated_cost_usd",
+    "status",
+    "ts",
+}
 
 
 @pytest.fixture
 def make(tmp_path):
-    """Settings with a private fallback file; keyword arguments override."""
+    """Settings; keyword arguments override."""
 
     def build(**overrides):
-        return make_settings(tmp_path / "uploads", **{"usage_fallback_path": tmp_path / "logs" / "usage.jsonl", **overrides})
+        return make_settings(tmp_path / "uploads", **overrides)
 
     return build
 
@@ -44,38 +57,30 @@ def settings(make):
     return make()
 
 
-@pytest.fixture
-def store(db):
-    return MongoStore(db)
-
-
-def build(settings, store, *results):
+def build(settings, *results):
     fake = FakeOpenAI(*results)
-    return AIClient(settings, store, fake), fake
+    return AIClient(settings, fake), fake
 
 
 def tokens(**counts):
     return dict.fromkeys(USAGE_TOKEN_FIELDS, 0) | counts
 
 
-def only_row(db):
-    """The single ledger row, without the per-call _id, ts, day and latency_ms (checked here)."""
-    [row] = db.api_usage.find()
-    assert row["day"] == row["ts"].date().isoformat()
+def only_row(ctx):
+    """The single buffered row, without the per-call _id, ts, date and latency_ms (checked here)."""
+    [row] = ctx.records
+    assert REQUIRED_FIELDS <= row.keys()
+    assert row["date"] == row["ts"].date().isoformat() and row["ts"].tzinfo is not None
     assert isinstance(row["latency_ms"], int) and row["latency_ms"] >= 0
-    return {name: value for name, value in row.items() if name not in {"_id", "ts", "day", "latency_ms"}}
+    return {name: value for name, value in row.items() if name not in {"_id", "ts", "date", "latency_ms"}}
 
 
-def refuse_insert(record):
-    raise ServerSelectionTimeoutError("no servers available")
+# --- request shapes and ledger rows ---
 
 
-# --- the five operations: request shape and ledger row ---
-
-
-def test_embed_sends_1536_float_vectors_and_logs_one_row(settings, store, db):
-    ai, fake = build(settings, store, embedding_response(2, prompt_tokens=12))
-    ctx = UsageContext(**ATTRIBUTION)
+def test_embed_sends_1536_float_vectors_and_buffers_one_row(settings):
+    ai, fake = build(settings, embedding_response(2, prompt_tokens=12))
+    ctx = UsageContext(**CONTEXT)
 
     vectors = ai.embed(["alpha", "beta"], ctx=ctx)
 
@@ -86,8 +91,9 @@ def test_embed_sends_1536_float_vectors_and_logs_one_row(settings, store, db):
             {"model": "text-embedding-3-small", "input": ["alpha", "beta"], "dimensions": 1536, "encoding_format": "float"},
         )
     ]
-    assert only_row(db) == {
+    assert only_row(ctx) == {
         "environment": "test",
+        **ATTRIBUTION,
         "operation": "embedding",
         "model": "text-embedding-3-small",
         "model_snapshot": "text-embedding-3-small",
@@ -96,33 +102,34 @@ def test_embed_sends_1536_float_vectors_and_logs_one_row(settings, store, db):
         "items": 2,
         "estimated_cost_usd": 0.00000024,  # 12 tokens x $0.02 per 1M
         "pricing_version": "2026-11-26",
-        **ATTRIBUTION,
         "openai_request_id": "req_embedding",
     }
-    assert [record["operation"] for record in ctx.records] == ["embedding"]
 
 
-def test_embed_sends_at_most_128_inputs_per_request(settings, store, db):
-    ai, fake = build(settings, store, embedding_response(128), embedding_response(2))
-    assert len(ai.embed([f"text {n}" for n in range(130)], ctx=UsageContext())) == 130
+def test_embed_sends_at_most_128_inputs_per_request(settings):
+    ai, fake = build(settings, embedding_response(128), embedding_response(2))
+    ctx = UsageContext()
+    assert len(ai.embed([f"text {n}" for n in range(130)], ctx=ctx)) == 130
     assert [len(kwargs["input"]) for _, kwargs in fake.calls] == [128, 2]
-    assert sorted(row["items"] for row in db.api_usage.find()) == [2, 128]
+    assert [row["items"] for row in ctx.records] == [128, 2]
 
 
-def test_embed_rejects_vectors_of_the_wrong_length_after_logging_them(settings, store, db):
-    ai, _ = build(settings, store, embedding_response(dimensions=3072, prompt_tokens=4))
+def test_embed_rejects_vectors_of_the_wrong_length_after_recording_them(settings):
+    ai, _ = build(settings, embedding_response(dimensions=3072, prompt_tokens=4))
+    ctx = UsageContext()
     with pytest.raises(UpstreamUnavailableError):
-        ai.embed(["x"], ctx=UsageContext())
-    row = only_row(db)
+        ai.embed(["x"], ctx=ctx)
+    row = only_row(ctx)
     assert (row["status"], row["error_type"], row["input_tokens"]) == ("error", "dimension_mismatch", 4)
 
 
 @pytest.mark.parametrize(("effort", "reasoning"), [(None, {}), ("low", {"reasoning": {"effort": "low"}})], ids=["no-effort", "effort"])
-def test_summarize_figure_request_and_row(make, store, db, effort, reasoning):
+def test_summarize_figure_request_and_row(make, effort, reasoning):
     usage = response_usage(2_000, cached=0, cache_write=1_000, ttl=(600, 400), output_tokens=300, reasoning=0)
-    ai, fake = build(make(vision_reasoning_effort=effort), store, text_response(" A bar chart. ", usage=usage))
+    ai, fake = build(make(vision_reasoning_effort=effort), text_response(" A bar chart. ", usage=usage))
+    ctx = UsageContext(**CONTEXT)
 
-    summary = ai.summarize_figure("data:image/webp;base64,AAAA", "Figure 2: Revenue", ctx=UsageContext(**ATTRIBUTION))
+    summary = ai.summarize_figure("data:image/webp;base64,AAAA", "Figure 2: Revenue", ctx=ctx)
 
     assert summary == "A bar chart."
     content = [
@@ -142,8 +149,9 @@ def test_summarize_figure_request_and_row(make, store, db, effort, reasoning):
         )
     ]
     # 1,000 uncached x 1.00 + 600 x 1.25 (30 m write) + 400 x 2.50 (12 h write) + 300 x 5.00 = 4,250 per 1M
-    assert only_row(db) == {
+    assert only_row(ctx) == {
         "environment": "test",
+        **ATTRIBUTION,
         "operation": "vision_summary",
         "model": "gpt-6.1-terra",
         "model_snapshot": VISION_SNAPSHOT,
@@ -159,44 +167,135 @@ def test_summarize_figure_request_and_row(make, store, db, effort, reasoning):
         "items": 1,
         "estimated_cost_usd": 0.00425,
         "pricing_version": "2026-11-26",
-        **ATTRIBUTION,
         "openai_request_id": "req_response",
     }
+
+
+# --- the document summary ---
+
+
+def test_summarize_document_uses_chat_completions_with_the_summary_prompt(settings):
+    ai, fake = build(settings, chat_response(f"  {SUMMARY}\n"))
+    ctx = UsageContext(**CONTEXT)
+
+    assert ai.summarize_document("Revenue grew in Europe.", ctx=ctx) == SUMMARY
+
+    assert fake.calls == [
+        (
+            "chat.completions.create",
+            {
+                "model": "gpt-4o-mini",
+                "messages": [
+                    {"role": "system", "content": SUMMARY_SYSTEM},
+                    {"role": "user", "content": SUMMARY_PROMPT + "Revenue grew in Europe."},
+                ],
+                "temperature": 0.3,
+            },
+        )
+    ]
+    assert SUMMARY_SYSTEM == "You summarize documents clearly and concisely. Output only the summary — no preamble."
+    assert SUMMARY_PROMPT == (
+        "Create a concise, information-dense summary that captures the main ideas, key points, and "
+        "important keywords from the document.\n\nDocument content:\n"
+    )
+    # gpt-4o-mini: 1,000 uncached x 0.15 + 200 cached x 0.075 + 150 x 0.60 = 255 per 1M
+    assert only_row(ctx) == {
+        "environment": "test",
+        **ATTRIBUTION,
+        "operation": "summary",
+        "model": "gpt-4o-mini",
+        "model_snapshot": SUMMARY_SNAPSHOT,
+        **SUCCESS,
+        **tokens(input_tokens=1200, cached_input_tokens=200, output_tokens=150, total_tokens=1350),
+        "items": 1,
+        "estimated_cost_usd": 0.000255,
+        "pricing_version": "2026-11-26",
+        "openai_request_id": "req_chat",
+    }
+
+
+def test_a_huge_document_is_cut_to_summary_max_input_chars(make):
+    ai, fake = build(make(summary_max_input_chars=1000, summary_model="gpt-6-luna", summary_temperature=0.0), chat_response())
+    ai.summarize_document("x" * 5000, ctx=UsageContext())
+    request = fake.calls[0][1]
+    assert request["messages"][1]["content"] == SUMMARY_PROMPT + "x" * 1000
+    assert (request["model"], request["temperature"]) == ("gpt-6-luna", 0.0)
+
+
+@pytest.mark.parametrize(
+    ("result", "error_type"),
+    [(chat_response("   "), "parse_error"), (chat_response(None), "parse_error"), (chat_response(None, refusal="No."), "refusal")],
+    ids=["blank", "no-content", "refusal"],
+)
+def test_an_unusable_summary_is_a_billed_error(settings, result, error_type):
+    ai, _ = build(settings, result)
+    ctx = UsageContext()
+    with pytest.raises(UpstreamUnavailableError):
+        ai.summarize_document("text", ctx=ctx)
+    row = only_row(ctx)
+    assert (row["status"], row["error_type"], row["input_tokens"]) == ("error", error_type, 1200)
+
+
+def test_a_summary_without_choices_is_a_parse_error(settings):
+    empty = chat_response().model_copy(update={"choices": []})
+    ai, _ = build(settings, empty)
+    ctx = UsageContext()
+    with pytest.raises(UpstreamUnavailableError):
+        ai.summarize_document("text", ctx=ctx)
+    assert only_row(ctx)["error_type"] == "parse_error"
 
 
 # --- failures ---
 
 
+def test_a_429_that_survives_the_sdk_retries_raises_rate_limit_exceeded(settings):
+    error = status_error(openai.RateLimitError, 429)
+    ai, _ = build(settings, error)
+    ctx = UsageContext()
+
+    with pytest.raises(RateLimitExceededError) as raised:
+        ai.embed(["x"], ctx=ctx)
+
+    assert raised.value.__cause__ is error
+    assert (raised.value.status_code, raised.value.code) == (503, "rate_limited")  # transient: never a skip
+    row = only_row(ctx)
+    assert (row["status"], row["error_type"], row["http_status"]) == ("error", "RateLimitError", 429)
+    assert (row["error_message"], row["openai_request_id"], row["estimated_cost_usd"]) == ("Rate limit reached.", "req_failed", 0)
+
+
 @pytest.mark.parametrize(
     ("error", "error_type", "http_status", "message", "openai_request_id"),
     [
-        (status_error(openai.RateLimitError, 429), "RateLimitError", 429, "Rate limit reached.", "req_failed"),
         (status_error(openai.AuthenticationError, 401, "Bad key."), "AuthenticationError", 401, "Bad key.", "req_failed"),
+        (status_error(openai.InternalServerError, 500, "Boom."), "InternalServerError", 500, "Boom.", "req_failed"),
         (timeout_error(), "APITimeoutError", None, "Request timed out.", None),
     ],
-    ids=["rate-limit", "authentication", "timeout"],
+    ids=["authentication", "server-error", "timeout"],
 )
-def test_sdk_errors_log_zero_tokens_and_raise_500(settings, store, db, error, error_type, http_status, message, openai_request_id):
-    ai, _ = build(settings, store, error)
+def test_other_sdk_errors_record_zero_tokens_and_raise_upstream_unavailable(settings, error, error_type, http_status, message, openai_request_id):
+    ai, _ = build(settings, error)
+    ctx = UsageContext()
 
     with pytest.raises(UpstreamUnavailableError) as raised:
-        ai.ocr_page("data:image/png;base64,AA", ctx=UsageContext())
+        ai.ocr_page("data:image/png;base64,AA", ctx=ctx)
 
-    assert raised.value.__cause__ is error  # the original SDK exception travels with the 500
-    assert (raised.value.status_code, raised.value.code, raised.value.headers) == (500, "upstream_unavailable", None)
-    row = only_row(db)
+    assert raised.value.__cause__ is error  # the original SDK exception travels with ours
+    assert not isinstance(raised.value, RateLimitExceededError)
+    assert (raised.value.status_code, raised.value.code) == (500, "upstream_unavailable")
+    row = only_row(ctx)
     assert (row["status"], row["error_type"], row["http_status"]) == ("error", error_type, http_status)
     assert (row["error_message"], row["openai_request_id"]) == (message, openai_request_id)
     assert {name: row[name] for name in USAGE_TOKEN_FIELDS} == tokens()
     assert row["estimated_cost_usd"] == 0
 
 
-def test_error_messages_are_redacted_flattened_and_capped(settings, store, db):
+def test_error_messages_are_redacted_flattened_and_capped(settings):
     noisy = "Incorrect API key provided: sk-proj-abc123********wxyz.\n" + "detail " * 100
-    ai, _ = build(settings, store, status_error(openai.AuthenticationError, 401, noisy))
+    ai, _ = build(settings, status_error(openai.AuthenticationError, 401, noisy))
+    ctx = UsageContext()
     with pytest.raises(UpstreamUnavailableError):
-        ai.summarize_figure("data:image/png;base64,AA", "", ctx=UsageContext())
-    message = only_row(db)["error_message"]
+        ai.summarize_figure("data:image/png;base64,AA", "", ctx=ctx)
+    message = only_row(ctx)["error_message"]
     assert message.startswith("Incorrect API key provided: sk-[redacted]. detail detail")
     assert len(message) == 300 and "\n" not in message
 
@@ -211,62 +310,18 @@ def test_error_messages_are_redacted_flattened_and_capped(settings, store, db):
     ],
     ids=["incomplete", "failed", "empty-text", "refusal"],
 )
-def test_unusable_vision_responses_are_billed_errors(settings, store, db, result, error_type):
-    ai, _ = build(settings, store, result)
+def test_unusable_vision_responses_are_billed_errors(settings, result, error_type):
+    ai, _ = build(settings, result)
+    ctx = UsageContext()
     with pytest.raises(UpstreamUnavailableError):
-        ai.summarize_figure("data:image/png;base64,AA", "", ctx=UsageContext())
-    row = only_row(db)
-    # The real usage is logged: these calls were billed.
+        ai.summarize_figure("data:image/png;base64,AA", "", ctx=ctx)
+    row = only_row(ctx)
+    # The real usage is recorded: these calls were billed.
     assert (row["status"], row["error_type"]) == ("error", error_type)
     assert ({name: row[name] for name in USAGE_TOKEN_FIELDS}, row["estimated_cost_usd"]) == (
         tokens(**WORKED_EXAMPLE),
         WORKED_EXAMPLE_COST,
     )
-
-
-# --- ledger outages ---
-
-
-def test_a_ledger_outage_appends_the_row_to_jsonl_and_returns_the_paid_result(settings, store, monkeypatch, caplog):
-    monkeypatch.setattr(store, "insert_usage", refuse_insert)
-    ai, _ = build(settings, store, text_response("A diagram."))
-    ctx = UsageContext(request_id="r1")
-
-    with caplog.at_level(logging.ERROR, logger="app.rag.usage"):
-        assert ai.summarize_figure("data:image/png;base64,AA", "", ctx=ctx) == "A diagram."
-
-    [line] = settings.usage_fallback_path.read_text(encoding="utf-8").splitlines()
-    saved = json_util.loads(line)
-    assert saved["_id"] == ctx.records[0]["_id"]  # replaying with mongoimport cannot double-count
-    assert (saved["operation"], saved["request_id"], saved["input_tokens"], saved["estimated_cost_usd"]) == (
-        "vision_summary",
-        "r1",
-        7421,
-        WORKED_EXAMPLE_COST,
-    )
-    assert "api_usage insert failed (ServerSelectionTimeoutError)" in caplog.text
-
-
-def test_a_ledger_outage_never_hides_the_upstream_error(settings, store, monkeypatch):
-    monkeypatch.setattr(store, "insert_usage", refuse_insert)
-    error = timeout_error()
-    ai, _ = build(settings, store, error)
-
-    with pytest.raises(UpstreamUnavailableError) as raised:
-        ai.embed(["x"], ctx=UsageContext())
-
-    assert raised.value.__cause__ is error
-    assert json_util.loads(settings.usage_fallback_path.read_text(encoding="utf-8"))["error_type"] == "APITimeoutError"
-
-
-def test_an_unwritable_fallback_file_is_logged_not_raised(make, store, monkeypatch, caplog, tmp_path):
-    blocker = tmp_path / "not-a-directory"
-    blocker.write_text("", encoding="utf-8")
-    monkeypatch.setattr(store, "insert_usage", refuse_insert)
-    ai, _ = build(make(usage_fallback_path=blocker / "usage.jsonl"), store, embedding_response())
-
-    assert len(ai.embed(["x"], ctx=UsageContext())) == 1
-    assert "fallback write failed" in caplog.text
 
 
 # --- keys and wiring ---
@@ -278,35 +333,21 @@ def test_an_unwritable_fallback_file_is_logged_not_raised(make, store, monkeypat
         lambda ai, ctx: ai.embed(["x"], ctx=ctx),
         lambda ai, ctx: ai.summarize_figure("data:image/png;base64,AA", "", ctx=ctx),
         lambda ai, ctx: ai.ocr_page("data:image/png;base64,AA", ctx=ctx),
+        lambda ai, ctx: ai.summarize_document("text", ctx=ctx),
     ],
-    ids=["embed", "summarize_figure", "ocr_page"],
+    ids=["embed", "summarize_figure", "ocr_page", "summarize_document"],
 )
-def test_without_a_key_every_call_fails_with_500_before_any_network(settings, store, db, call):
-    ai = AIClient(settings, store)  # TEST_VALUES: openai_api_key=""
+def test_without_a_key_every_call_fails_before_any_network(settings, call):
+    ai = AIClient(settings)  # TEST_VALUES: openai_api_key=""
+    ctx = UsageContext()
 
-    with pytest.raises(UpstreamUnavailableError) as raised:
-        call(ai, UsageContext())
+    with pytest.raises(UpstreamUnavailableError):
+        call(ai, ctx)
 
-    assert (raised.value.status_code, raised.value.headers) == (500, None)
-    assert db.api_usage.count_documents({}) == 0  # nothing was sent, so nothing was billed
+    assert ctx.records == []  # nothing was sent, so nothing was billed
 
 
-def test_a_key_builds_one_sdk_client_with_explicit_retries_and_timeout(make, store):
-    ai = AIClient(make(openai_api_key="sk-test-not-a-real-key"), store)
+def test_a_key_builds_one_sdk_client_with_explicit_retries_and_timeout(make):
+    ai = AIClient(make(openai_api_key="sk-test-not-a-real-key"))
     assert isinstance(ai._client, openai.OpenAI)
     assert (ai._client.max_retries, ai._client.timeout) == (3, 120)
-
-
-def test_the_app_wires_the_ai_client_and_renders_upstream_errors_as_500(make_client, fake_openai, db):
-    client = make_client()
-    fake_openai.results.append(embedding_response())
-    client.app.state.ai_client.embed(["x"], ctx=UsageContext(client_tag="wiring"))
-    assert db.api_usage.count_documents({"client_tag": "wiring"}) == 1
-
-    def upstream_down() -> None:
-        raise UpstreamUnavailableError()
-
-    client.app.add_api_route("/upstream-probe", upstream_down)
-    response = client.get("/upstream-probe")
-    assert (response.status_code, response.json()["error"]["code"]) == (500, "upstream_unavailable")
-    assert "Retry-After" not in response.headers

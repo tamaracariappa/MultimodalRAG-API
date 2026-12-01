@@ -1,30 +1,38 @@
-"""Standalone PNG, JPEG and WebP uploads (PLAN.md §5.3): the whole file is one figure.
+"""Standalone PNG, JPEG and WebP files: the whole file is one figure.
 
-No noise filters, since the upload was deliberate. EXIF rotation, transparency and downscaling
-are applied in memory when the image is summarised (base.prepare_for_vision); the file itself is
-never modified.
+Before any vision call the picture goes through the noise rules Office pictures get
+(ooxml.inspect_picture: figures.py's aspect, size, blank, ink, edge and QR checks). A picture
+that fails one is refused as a permanent skip, so no vision call is ever paid for it. EXIF
+rotation, transparency and downscaling are applied in memory when the image is summarised
+(base.prepare_for_vision); the file itself is never modified.
 """
 
 import hashlib
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
-
 from app.config import Settings
+from app.errors import AppError
 from app.extractors.base import Extraction, FigureCandidate
+from app.extractors.ooxml import inspect_picture
+
+# A noise rule's reason -> the partner's embeddingSkipReason; every other reason is low_information.
+SKIP_REASONS = {"blank": "blank_image", "near_blank": "blank_image", "qr_code": "qr_only"}
 
 
 def extract(path: Path, filename: str, settings: Settings) -> Extraction:
-    with Image.open(path) as image:
-        width, height = image.size
+    data = path.read_bytes()
+    reason, area = inspect_picture(data)
+    if reason:
+        code = SKIP_REASONS.get(reason, "low_information")
+        raise AppError(400, code, f"The image was not indexed ({reason.replace('_', ' ')}).")
     figure = FigureCandidate(
         unit=1,
         figure_locator={"kind": "image"},
         locator={"image": True},
-        image_hash=hashlib.sha256(path.read_bytes()).hexdigest(),  # same bytes, same cached summary
+        image_hash=hashlib.sha256(data).hexdigest(),
         caption=f"image file {filename}",
-        area=float(width * height),
+        area=area,
     )
     return Extraction(units=1, texts=[], tables=[], figures=[figure], skips=[], warnings=[])
 

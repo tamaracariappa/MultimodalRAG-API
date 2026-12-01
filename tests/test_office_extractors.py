@@ -14,8 +14,7 @@ from app.extractors import EXTRACT, RENDER, ooxml
 from app.rag import partner_pipeline as pp
 from app.rag.openai_client import AIClient
 from app.rag.usage import UsageContext
-from app.storage.mongo_store import MongoStore
-from factories import book_xlsx_bytes, checker_png, deck_pptx_bytes, flat_png, letter_docx_bytes, make_settings
+from factories import book_xlsx_bytes, checker_png, deck_pptx_bytes, flat_png, letter_docx_bytes, make_settings, png, qr_png
 from fake_openai import FakeOpenAI, text_response
 
 
@@ -32,24 +31,6 @@ def extract(tmp_path, name, data):
 
 def reasons(extraction):
     return [(skip.page, skip.kind, skip.reason) for skip in extraction.skips]
-
-
-def png(array):
-    buffer = io.BytesIO()
-    Image.fromarray(np.asarray(array, dtype=np.uint8)).save(buffer, "PNG")
-    return buffer.getvalue()
-
-
-def qr_png():
-    """25x25 modules: three finder patterns and seeded noise, as tests/test_figures.py draws them."""
-    grid = np.random.default_rng(1).random((25, 25)) < 0.5
-    finder = np.ones((7, 7), bool)
-    finder[1:6, 1:6] = False
-    finder[2:5, 2:5] = True
-    for y, x in ((0, 0), (0, 18), (18, 0)):
-        grid[max(y - 1, 0) : y + 8, max(x - 1, 0) : x + 8] = False
-        grid[y : y + 7, x : x + 7] = finder
-    return png(np.pad(np.kron(~grid, np.ones((8, 8))) * 255, 32, constant_values=255))
 
 
 # --- pptx ---
@@ -231,12 +212,12 @@ def test_rendering_refuses_member_names_that_leave_the_archive(tmp_path, member)
     ],
     ids=["docx", "xlsx", "pptx"],
 )
-def test_office_files_become_flat_chunks_with_summarised_figures(tmp_path, db, name, build, first_lines):
-    settings = make_settings(tmp_path / "uploads", usage_fallback_path=tmp_path / "usage.jsonl")
+def test_office_files_become_flat_chunks_with_summarised_figures(tmp_path, name, build, first_lines):
+    settings = make_settings(tmp_path / "uploads")
     path = saved(tmp_path, name, build())
     fake = FakeOpenAI(text_response("A checkerboard."))
     result = pp.extract_partner_chunks(
-        path, name, path.suffix[1:], settings=settings, ai=AIClient(settings, MongoStore(db), fake), ctx=UsageContext()
+        path, name, path.suffix[1:], settings=settings, ai=AIClient(settings, fake), ctx=UsageContext()
     )
     assert [chunk.chunk_data.split("\n")[0] for chunk in result.chunks] == first_lines
     assert result.counts["figures"]["summarized"] == 1

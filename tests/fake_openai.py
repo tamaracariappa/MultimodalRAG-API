@@ -8,6 +8,8 @@ from typing import Any
 import httpx2
 import openai
 from openai.types import CreateEmbeddingResponse, Embedding
+from openai.types.chat import ChatCompletion, ChatCompletionMessage
+from openai.types.chat.chat_completion import Choice
 from openai.types.create_embedding_response import Usage as EmbeddingUsage
 from openai.types.responses import (
     Response,
@@ -17,6 +19,7 @@ from openai.types.responses import (
     ResponseUsage,
 )
 from openai.types.responses.response import IncompleteDetails
+from openai.types.completion_usage import CompletionUsage, PromptTokensDetails
 from openai.types.responses.response_usage import (
     InputTokensDetails,
     InputTokensDetailsCacheWriteTokensDetails,
@@ -25,6 +28,11 @@ from openai.types.responses.response_usage import (
 
 RESPONSES_URL = "https://api.openai.com/v1/responses"
 VISION_SNAPSHOT = "gpt-6.1-terra-2026-09-30"
+SUMMARY_SNAPSHOT = "gpt-4o-mini-2024-07-18"
+SUMMARY = (
+    "Quarterly report: revenue grew in every region, led by Europe. A revenue-by-region table "
+    "and two figures, a checker pattern and quarterly revenue bars, support the results."
+)
 
 
 class FakeOpenAI:
@@ -36,6 +44,7 @@ class FakeOpenAI:
         self.calls: list[tuple[str, dict[str, Any]]] = []
         self.embeddings = SimpleNamespace(create=partial(self._handle, "embeddings.create"))
         self.responses = SimpleNamespace(create=partial(self._handle, "responses.create"))
+        self.chat = SimpleNamespace(completions=SimpleNamespace(create=partial(self._handle, "chat.completions.create")))
 
     def _handle(self, endpoint: str, **kwargs: Any) -> Any:
         self.calls.append((endpoint, kwargs))
@@ -105,6 +114,34 @@ def text_response(
         id="msg_1", type="message", role="assistant", status="completed", content=[part]
     )
     return _response(Response, message, VISION_SNAPSHOT, status, reason, usage)
+
+
+def chat_response(
+    text: str | None = SUMMARY,
+    *,
+    refusal: str | None = None,
+    prompt_tokens: int = 1200,
+    cached: int = 200,
+    completion_tokens: int = 150,
+) -> ChatCompletion:
+    """What chat.completions.create returns for a document summary; validated, so a renamed SDK
+    field fails here."""
+    message = ChatCompletionMessage(role="assistant", content=text, refusal=refusal)
+    response = ChatCompletion(
+        id="chatcmpl_1",
+        object="chat.completion",
+        created=1764547200,
+        model=SUMMARY_SNAPSHOT,
+        choices=[Choice(index=0, finish_reason="stop", message=message)],
+        usage=CompletionUsage(
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=prompt_tokens + completion_tokens,
+            prompt_tokens_details=PromptTokensDetails(cached_tokens=cached),
+        ),
+    )
+    response._request_id = "req_chat"
+    return response
 
 
 def _response(

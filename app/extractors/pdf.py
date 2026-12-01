@@ -6,7 +6,6 @@ and per render, so a figure request waits for one page of an ingest, never a who
 _squash, _inside, _lead_in, _caption and _raster_bytes are ported from the base pipeline.
 """
 
-import hashlib
 import re
 from collections.abc import Sequence
 from pathlib import Path
@@ -90,7 +89,7 @@ def render_figure(path: Path, figure_locator: dict[str, Any]) -> bytes:
 
 
 def render_ocr_page(path: Path, page: int) -> bytes:
-    """A scanned page (1-based) as PNG, pixel for pixel what extract() hashed."""
+    """A scanned page (1-based) as PNG, for its OCR call."""
     with MUPDF_LOCK, pymupdf.open(path, filetype="pdf") as document:
         return _ocr_png(document[page - 1])
 
@@ -98,13 +97,12 @@ def render_ocr_page(path: Path, page: int) -> bytes:
 def _page(
     page: Any, infos: list[dict[str, Any]], repeated: set[str], find_tables: bool, skips: list[figures.Skip]
 ) -> tuple[ExtractedText | None, list[ExtractedTable], list[dict[str, Any]], OcrPageCandidate | None]:
-    """One page, called with MUPDF_LOCK held. A scanned page is only rendered and hashed: no
-    tables and no figures, so its pixels are never billed or indexed twice."""
+    """One page, called with MUPDF_LOCK held. A scanned page is only noted: no tables and no
+    figures, so its pixels are never billed or indexed twice, and it is rendered once, for OCR."""
     number = page.number + 1
     blocks = [block for block in page.get_text("blocks") if block[_BLOCK_TYPE] == _TEXT_BLOCK]
     if _needs_ocr(page, infos, blocks):
-        image_hash = hashlib.sha256(_ocr_png(page)).hexdigest()
-        return None, [], [], OcrPageCandidate(number, number, image_hash, {"page": number})
+        return None, [], [], OcrPageCandidate(number, number, {"page": number})
     found = page.find_tables().tables if find_tables else []
     boxes = [table.bbox for table in found]
     blocks = [block for block in blocks if not _inside(block, boxes)]

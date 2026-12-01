@@ -46,7 +46,6 @@ class OcrPageCandidate:
 
     unit: int
     page: int  # 1-based, as render_ocr_page takes it
-    image_hash: str  # sha256 of the page rendered for OCR: the transcription cache key
     locator: dict
 
 

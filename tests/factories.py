@@ -20,18 +20,15 @@ from pptx.util import Inches
 
 from app.config import Settings
 
-INGEST_KEY = "ingest-test-key-0123456789abcdef0123"
-INGEST_HEADERS = {"X-API-Key": INGEST_KEY}
-TEST_DB = "TAMARA_TEST"
+TENANT = "TAMARA"
+TEST_DB = "DOCUMENTATION_TAMARA"  # TENANT_DB_PREFIX + TENANT
 DOC_ID = "6650f0c2e4b0a1b2c3d4e5f6"
 OTHER_DOC_ID = "6650f0c2e4b0a1b2c3d4e5f7"
 S3_HOST = "s3.amazonaws.com"
 
 TEST_VALUES: dict[str, Any] = {
     "app_env": "test",
-    "ingest_api_keys": INGEST_KEY,
     "mongodb_uri": "mongodb://offline.invalid:27017",
-    "mongodb_db": TEST_DB,
     "openai_api_key": "",  # never a real key, even if the shell exports one: tests inject FakeOpenAI
     "vision_concurrency": 1,  # a deterministic vision call order; mongomock is not thread-safe either
     "clamav_host": "",  # never a real scanner, even if the shell exports one
@@ -48,10 +45,13 @@ def seed_document(mongo: Any, document_id: str = DOC_ID, *, db: str = TEST_DB, *
     mongo[db]["documents"].insert_one({"_id": ObjectId(document_id), "name": "test document", "isDeleted": False, **fields})
 
 
+WRITTEN_FIELDS = ("embeddingStatus", "documentParsedStatus", "embeddingSkipReason", "summary")
+
+
 def document_status(mongo: Any, document_id: str = DOC_ID, *, db: str = TEST_DB) -> dict[str, Any]:
-    """The three fields this service writes on a partner document."""
+    """The four fields this service writes on a partner document."""
     doc = mongo[db]["documents"].find_one({"_id": ObjectId(document_id)})
-    return {name: doc[name] for name in ("embeddingStatus", "documentParsedStatus", "embeddingSkipReason") if name in doc}
+    return {name: doc[name] for name in WRITTEN_FIELDS if name in doc}
 
 
 def temp_files(upload_dir: Path) -> list[Path]:
@@ -300,18 +300,26 @@ def letter_docx_bytes() -> bytes:
     return _saved(document)
 
 
-def multipart_body(fields: dict[str, str], filename: str, content: bytes) -> tuple[bytes, dict[str, str]]:
-    """A hand-built multipart body, for file names an HTTP client would escape (NUL, backslash)."""
-    boundary = "offline-test-boundary"
-    parts = [
-        f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n{value}\r\n'.encode()
-        for name, value in fields.items()
-    ]
-    parts.append(
-        f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
-        "Content-Type: application/octet-stream\r\n\r\n".encode()
-        + content
-        + b"\r\n"
-    )
-    parts.append(f"--{boundary}--\r\n".encode())
-    return b"".join(parts), {"Content-Type": f"multipart/form-data; boundary={boundary}"}
+def png(array: Any) -> bytes:
+    buffer = io.BytesIO()
+    Image.fromarray(np.asarray(array, dtype=np.uint8)).save(buffer, "PNG")
+    return buffer.getvalue()
+
+
+def qr_png() -> bytes:
+    """25x25 modules: three finder patterns and seeded noise, as tests/test_figures.py draws them."""
+    grid = np.random.default_rng(1).random((25, 25)) < 0.5
+    finder = np.ones((7, 7), bool)
+    finder[1:6, 1:6] = False
+    finder[2:5, 2:5] = True
+    for y, x in ((0, 0), (0, 18), (18, 0)):
+        grid[max(y - 1, 0) : y + 8, max(x - 1, 0) : x + 8] = False
+        grid[y : y + 7, x : x + 7] = finder
+    return png(np.pad(np.kron(~grid, np.ones((8, 8))) * 255, 32, constant_values=255))
+
+
+def blank_pdf_bytes() -> bytes:
+    """One empty page: nothing to extract."""
+    with pymupdf.open() as document:
+        document.new_page()
+        return document.tobytes()
