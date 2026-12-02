@@ -106,8 +106,9 @@ def test_scanned_pages_skip_table_and_figure_detection(tmp_path, monkeypatch):
     monkeypatch.setattr(figures, "raster_figures", spy("raster", figures.raster_figures))
     monkeypatch.setattr(figures, "vector_figures", spy("vector", figures.vector_figures))
     monkeypatch.setattr(pymupdf.Page, "find_tables", spy("tables", pymupdf.Page.find_tables))
+    monkeypatch.setattr(pymupdf.Page, "get_layout", spy("onnx-layout", pymupdf.Page.get_layout))
     extract(tmp_path, build(scan_page, prose_page, outlined))
-    assert seen == [("tables", 2), ("raster", 2), ("vector", 2)]
+    assert seen == [("tables", 2), ("raster", 2), ("vector", 2)]  # the digital page never loads ONNX
 
 
 @pytest.mark.parametrize(

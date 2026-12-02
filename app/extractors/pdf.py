@@ -103,7 +103,9 @@ def _page(
     blocks = [block for block in page.get_text("blocks") if block[_BLOCK_TYPE] == _TEXT_BLOCK]
     if _needs_ocr(page, infos, blocks):
         return None, [], [], OcrPageCandidate(number, number, {"page": number})
-    found = page.find_tables().tables if find_tables else []
+    # use_layout=False: by default PyMuPDF 2.2 loads its ONNX layout model and runs it on every
+    # page, seconds each on a fraction of a CPU. The line-based finder alone keeps ruled tables.
+    found = page.find_tables(use_layout=False).tables if find_tables else []
     boxes = [table.bbox for table in found]
     blocks = [block for block in blocks if not _inside(block, boxes)]
     tables = []
