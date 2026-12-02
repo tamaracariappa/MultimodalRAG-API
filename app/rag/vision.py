@@ -1,18 +1,20 @@
-"""The paid enrichment steps of an ingest: figure summaries and scanned-page OCR.
+"""The paid enrichment steps of an ingest: scanned-page OCR and figure summaries.
 
-summarize_figures and transcribe_pages never raise for one bad image: a failed call is counted,
-warned about and left out, so one figure never fails the document. A rate limit is the exception
-(RateLimitExceededError): it fails the job for BullMQ to retry later, instead of indexing every
-remaining figure by its caption alone.
+enrich never raises for one bad image: a failed call is counted, warned about and left out, so one
+figure never fails the document. A rate limit is the exception (RateLimitExceededError): it fails
+the job for BullMQ to retry later, instead of indexing every remaining figure by its caption alone.
 """
 
 import base64
 import logging
+import threading
 from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from app.config import Settings
 from app.errors import RateLimitExceededError
@@ -30,83 +32,65 @@ MAX_LISTED = 50  # figure_skips.samples
 OUTCOMES = ("summarized", "pending", "failed")  # per figure, reported in counts.figures
 
 Described = tuple[str, str, str]  # one figure's (image_hash, summary, outcome)
-ItemT = TypeVar("ItemT")
+Call = Callable[[UsageContext], str]  # one vision call; its api_usage rows go to the context it gets
+
+# One image is rendered and normalised at a time: full-size pixels never pile up in a 512 MiB pod,
+# and a quarter of a CPU gains nothing from more. Only the HTTP waits overlap.
+_PIXELS = threading.Lock()
 
 
-def summarize_figures(
-    figures: list[FigureCandidate],
+def enrich(
+    extraction: Extraction,
     path: Path,
     file_type: str,
     *,
     settings: Settings,
     ai: AIClient,
     ctx: UsageContext,
-    cap: int,
+    ocr_cap: int,
+    vision_cap: int,
     warnings: list[str],
-) -> list[Described]:
-    """The largest distinct figures first, up to `cap`, VISION_CONCURRENCY at a time; the rest
-    stay pending. Identical pixels are described once. A failed call marks its figure failed and
-    adds a warning. Pending and failed figures are embedded by caption."""
-    keys = [figure.image_hash for figure in figures]
+) -> tuple[list[ExtractedText], dict[str, int], list[Described]]:
+    """Every vision call of the document in one pool, VISION_CONCURRENCY at a time: the scanned
+    pages in page order, up to `ocr_cap`, then the largest distinct figures, up to `vision_cap`
+    (identical pixels are described once). Results are merged back by position, never by
+    completion order. Returns the OCR texts (located {"page": n, "ocr": True}), counts.ocr and
+    one Described per figure; pending and failed figures are embedded by caption."""
+    pages = extraction.ocr_pages[:ocr_cap]
     largest: dict[str, FigureCandidate] = {}  # one figure per distinct image, largest area first
-    for key, figure in sorted(zip(keys, figures), key=lambda pair: pair[1].area, reverse=True):
-        largest.setdefault(key, figure)
-    todo = list(largest.items())[:cap]
+    for figure in sorted(extraction.figures, key=lambda figure: figure.area, reverse=True):
+        largest.setdefault(figure.image_hash, figure)
+    todo = list(largest.items())[:vision_cap]
+    render = RENDER[file_type]
+    calls: list[Call] = [partial(_transcribe, ai, path, page) for page in pages]
+    calls += [partial(_describe, ai, render, path, figure) for _, figure in todo]
+    results = _attempt(calls, settings.vision_concurrency, ctx)
+
+    texts: list[ExtractedText] = []
+    for page, result in zip(pages, results):
+        if isinstance(result, Exception):
+            logger.warning("Page %s of document %s not transcribed", page.page, ctx.document_id, exc_info=result)
+            warnings.append(f"Scanned page {page.page} could not be transcribed ({type(result).__name__}); it is not indexed.")
+            continue
+        texts.append(ExtractedText(page.unit, result, page.locator | {"ocr": True}))
+    past_cap = len(extraction.ocr_pages) - len(pages)
+    if past_cap:
+        warnings.append(f"{past_cap} scanned page(s) were not transcribed: the OCR cap is {ocr_cap} pages per ingest.")
+    counts = {"detected": len(extraction.ocr_pages), "transcribed": len(texts), "skipped_cap": past_cap, "failed": len(pages) - len(texts)}
+
     outcomes = dict.fromkeys(list(largest)[len(todo) :], "pending")
     summaries: dict[str, str] = {}
-    render = RENDER[file_type]
-
-    def describe(figure: FigureCandidate) -> str:
-        return ai.summarize_figure(_data_url(render(path, figure.figure_locator)), figure.caption, ctx=ctx)
-
-    results = _attempt(describe, [figure for _, figure in todo], settings.vision_concurrency)
-    for (key, figure), result in zip(todo, results):
+    for (key, figure), result in zip(todo, results[len(pages) :]):
         if isinstance(result, Exception):
             logger.warning("Figure %s of document %s not summarised", key[:12], ctx.document_id, exc_info=result)
             outcomes[key] = "failed"
             label = chunking.locator_label(figure.locator)
-            warnings.append(
-                f"A figure on {label} could not be summarised ({type(result).__name__}); it is indexed by its caption."
-            )
+            warnings.append(f"A figure on {label} could not be summarised ({type(result).__name__}); it is indexed by its caption.")
             continue
         outcomes[key] = "summarized"
         summaries[key] = result
-    return [(key, summaries.get(key, ""), outcomes[key]) for key in keys]
-
-
-def transcribe_pages(
-    pages: list[OcrPageCandidate],
-    path: Path,
-    *,
-    settings: Settings,
-    ai: AIClient,
-    ctx: UsageContext,
-    cap: int,
-    warnings: list[str],
-) -> tuple[list[ExtractedText], dict[str, int]]:
-    """OCR of scanned PDF pages in page order, up to `cap`, VISION_CONCURRENCY at a time; each page
-    is rendered once, for its call. A transcription becomes a text unit located
-    {"page": n, "ocr": True}; a page past the cap or whose call failed adds a warning and is not
-    indexed. Returns the texts and counts.ocr."""
-    todo = pages[:cap]
-
-    def transcribe(page: OcrPageCandidate) -> str:
-        return ai.ocr_page(_data_url(render_ocr_page(path, page.page)), ctx=ctx)
-
-    texts: list[ExtractedText] = []
-    for page, result in zip(todo, _attempt(transcribe, todo, settings.vision_concurrency)):
-        if isinstance(result, Exception):
-            logger.warning("Page %s of document %s not transcribed", page.page, ctx.document_id, exc_info=result)
-            warnings.append(
-                f"Scanned page {page.page} could not be transcribed ({type(result).__name__}); it is not indexed."
-            )
-            continue
-        texts.append(ExtractedText(page.unit, result, page.locator | {"ocr": True}))
-    past_cap = len(pages) - len(todo)
-    if past_cap:
-        warnings.append(f"{past_cap} scanned page(s) were not transcribed: the OCR cap is {cap} pages per ingest.")
-    counts = {"detected": len(pages), "transcribed": len(texts), "skipped_cap": past_cap, "failed": len(todo) - len(texts)}
-    return texts, counts
+    described = [(figure.image_hash, summaries.get(figure.image_hash, ""), outcomes[figure.image_hash]) for figure in extraction.figures]
+    return texts, counts, described
 
 
 def figure_counts(extraction: Extraction, described: list[Described]) -> dict[str, int]:
@@ -130,24 +114,45 @@ def figure_skips(skips: list[Skip]) -> dict[str, Any]:
     }
 
 
+def _transcribe(ai: AIClient, path: Path, page: OcrPageCandidate, ctx: UsageContext) -> str:
+    """OCR of one scanned page, rendered for this call only."""
+    with _PIXELS:
+        image = _data_url(render_ocr_page(path, page.page))
+    return ai.ocr_page(image, ctx=ctx)
+
+
+def _describe(ai: AIClient, render: Callable[[Path, dict], bytes], path: Path, figure: FigureCandidate, ctx: UsageContext) -> str:
+    """A summary of one figure, rendered for this call only."""
+    with _PIXELS:
+        image = _data_url(render(path, figure.figure_locator))
+    return ai.summarize_figure(image, figure.caption, ctx=ctx)
+
+
 def _data_url(image: bytes) -> str:
     """Image bytes as the data: URL a vision call sends, normalised by prepare_for_vision."""
     data, mime = prepare_for_vision(image)
     return f"data:{mime};base64,{base64.b64encode(data).decode()}"
 
 
-def _attempt(call: Callable[[ItemT], str], items: list[ItemT], concurrency: int) -> list[str | Exception]:
-    """`call` on every item, `concurrency` at a time, results in order. Best effort: a failure
-    comes back as its exception, so one bad image never fails the document. A rate limit is
-    raised instead; the calls not yet started are cancelled."""
+def _attempt(calls: list[Call], concurrency: int, ctx: UsageContext) -> list[str | Exception]:
+    """Every call, `concurrency` at a time, results in call order. Best effort: a failure comes
+    back as its exception, so one bad image never fails the document. A rate limit is raised
+    instead once the running calls end; the calls not yet started are cancelled. Each call buffers
+    its api_usage rows in a context of its own, merged into ctx.records in call order afterwards,
+    failures included: no pool thread ever writes a shared list."""
+    own = [replace(ctx, records=[]) for _ in calls]
 
-    def run(item: ItemT) -> str | Exception:
+    def run(call: Call, call_ctx: UsageContext) -> str | Exception:
         try:
-            return call(item)
+            return call(call_ctx)
         except RateLimitExceededError:
             raise
         except Exception as exc:
             return exc
 
-    with ThreadPoolExecutor(concurrency, thread_name_prefix="vision") as pool:
-        return list(pool.map(run, items))
+    try:
+        with ThreadPoolExecutor(concurrency, thread_name_prefix="vision") as pool:
+            return list(pool.map(run, calls, own))
+    finally:
+        for call_ctx in own:
+            ctx.records.extend(call_ctx.records)

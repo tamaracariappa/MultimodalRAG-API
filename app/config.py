@@ -47,7 +47,7 @@ class Settings(BaseSettings):
     usage_fallback_path: Path = Path("logs/usage_fallback.jsonl")
     max_vision_calls_per_ingest: int = Field(100, ge=1)
     max_ocr_pages_per_ingest: int = Field(50, ge=1)
-    vision_concurrency: int = Field(4, ge=1)
+    vision_concurrency: int = Field(8, ge=1)  # vision calls in flight per job (I/O-bound)
     pdf_find_tables: bool = True
 
     upload_dir: Path = Path("uploads")

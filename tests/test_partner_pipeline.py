@@ -5,6 +5,8 @@ tests/test_worker.py. Offline: FakeOpenAI and httpx.MockTransport; nothing touch
 import json
 import logging
 import re
+import threading
+import time
 from datetime import UTC, datetime, timedelta, timezone
 
 import httpx
@@ -12,11 +14,12 @@ import openai
 import pytest
 from bson import ObjectId, json_util
 
-from app.extractors.base import ExtractedTable, ExtractedText, FigureCandidate
+from app.extractors.base import ExtractedTable, ExtractedText, Extraction, FigureCandidate, OcrPageCandidate
 from app.rag import partner_pipeline as pp
-from app.rag.openai_client import AIClient
+from app.rag import vision
+from app.rag.openai_client import OCR_PROMPT, AIClient
 from app.rag.usage import UsageContext
-from factories import hybrid_pdf_bytes, make_settings, report_pdf_bytes
+from factories import checker_png, hybrid_pdf_bytes, make_settings, report_pdf_bytes
 from fake_openai import SUMMARY, FakeOpenAI, chat_response, embed_inputs, embedding_response, status_error, text_response
 from scripts import export_partner_json as cli
 
@@ -147,6 +150,48 @@ def test_a_failed_figure_summary_warns_and_keeps_the_figure_by_its_caption(repor
     assert result.warnings == ["A figure on page 2 could not be summarised (UpstreamUnavailableError); it is indexed by its caption."]
     assert sum(chunk.chunk_data.startswith("Figure (page 2): Caption: ") for chunk in result.chunks) == 1
     assert [row["status"] for row in ctx.records] == ["error", "success"]
+
+
+def test_one_vision_pool_overlaps_ocr_and_figures_and_merges_by_position(tmp_path, monkeypatch):
+    """The OCR call and both figure calls are in flight at once and finish in another order, one
+    failing: each answer lands on its own page or figure, chunks keep reading order and the ledger
+    keeps call order, never completion order."""
+    monkeypatch.setattr(vision, "render_ocr_page", lambda path, page: checker_png())
+    monkeypatch.setattr(vision, "RENDER", {"pdf": lambda path, locator: checker_png()})
+    small, large = figure(2, {"page": 2}, "small chart", area=1.0), figure(2, {"page": 2}, "large chart", area=2.0)
+    extraction = Extraction(3, [], [], [small, large], [], [], [OcrPageCandidate(3, 3, {"page": 3})])
+    together = threading.Barrier(3, timeout=10)  # broken unless all three calls are in flight at once
+
+    def answer(**request):
+        prompt = request["input"][0]["content"][0]["text"]
+        together.wait()
+        if prompt == OCR_PROMPT:
+            time.sleep(0.05)  # finishes last, yet its ledger row stays first
+            return text_response("Scanned words.")
+        if prompt.endswith("small chart"):
+            raise status_error(openai.InternalServerError, 500, "Boom.")
+        return text_response("A large chart.")
+
+    settings = make_settings(tmp_path / "uploads", vision_concurrency=8)
+    ai, ctx, warnings = AIClient(settings, FakeOpenAI(answer, answer, answer)), UsageContext(), []
+    texts, counts, described = vision.enrich(
+        extraction, tmp_path / "doc.pdf", "pdf", settings=settings, ai=ai, ctx=ctx, ocr_cap=5, vision_cap=5, warnings=warnings
+    )
+
+    assert described == [(small.image_hash, "", "failed"), (large.image_hash, "A large chart.", "summarized")]
+    assert counts == {**NO_OCR, "detected": 1, "transcribed": 1}
+    assert warnings == ["A figure on page 2 could not be summarised (UpstreamUnavailableError); it is indexed by its caption."]
+    assert [(row["operation"], row["status"]) for row in ctx.records] == [
+        ("ocr", "success"),
+        ("vision_summary", "success"),
+        ("vision_summary", "error"),
+    ]
+    chunks = pp.flat_chunks("doc.pdf", texts, [], extraction.figures, described)
+    assert [(chunk.chunk_number, chunk.page, chunk.chunk_data.split("\n")[0]) for chunk in chunks] == [
+        (0, 2, "Figure (page 2): Caption: small chart"),
+        (1, 2, "Figure (page 2): A large chart."),
+        (2, 3, "doc.pdf | page 3"),
+    ]
 
 
 @pytest.mark.parametrize(("max_ocr_pages", "outcome"), [(None, "transcribed"), (0, "skipped_cap")])

@@ -21,7 +21,7 @@ from app.extractors.base import ExtractedTable, ExtractedText, FigureCandidate
 from app.rag import chunking
 from app.rag.openai_client import AIClient
 from app.rag.usage import UsageContext
-from app.rag.vision import Described, figure_counts, figure_skips, summarize_figures, transcribe_pages
+from app.rag.vision import Described, enrich, figure_counts, figure_skips
 
 logger = logging.getLogger(__name__)
 
@@ -87,15 +87,16 @@ def extract_partner_chunks(
     max_vision_calls: int | None = None,
     max_ocr_pages: int | None = None,
 ) -> PartnerExtractionResult:
-    """Extract, transcribe scanned pages, summarise figures (largest first) and cut flat chunks.
-    The caps default to MAX_VISION_CALLS_PER_INGEST and MAX_OCR_PAGES_PER_INGEST."""
+    """Extract, then transcribe scanned pages and summarise figures (largest first) in one vision
+    pool, and cut flat chunks. The caps default to MAX_VISION_CALLS_PER_INGEST and
+    MAX_OCR_PAGES_PER_INGEST."""
     extraction = EXTRACT[file_type](path, filename, settings)
     warnings = list(extraction.warnings)
     ocr_cap = settings.max_ocr_pages_per_ingest if max_ocr_pages is None else max_ocr_pages
     vision_cap = settings.max_vision_calls_per_ingest if max_vision_calls is None else max_vision_calls
-    shared = {"settings": settings, "ai": ai, "ctx": ctx, "warnings": warnings}
-    ocr_texts, ocr_counts = transcribe_pages(extraction.ocr_pages, path, cap=ocr_cap, **shared)
-    described = summarize_figures(extraction.figures, path, file_type, cap=vision_cap, **shared)
+    ocr_texts, ocr_counts, described = enrich(
+        extraction, path, file_type, settings=settings, ai=ai, ctx=ctx, ocr_cap=ocr_cap, vision_cap=vision_cap, warnings=warnings
+    )
     chunks = flat_chunks(filename, [*extraction.texts, *ocr_texts], extraction.tables, extraction.figures, described)
     by_type = Counter(chunk.content_type for chunk in chunks)
     counts = {
