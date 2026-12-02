@@ -49,7 +49,10 @@ FILE_TYPES = {
     ".jpg": ("image", "image/jpeg"),
     ".jpeg": ("image", "image/jpeg"),
     ".webp": ("image", "image/webp"),
+    ".txt": ("txt", "text/plain"),
+    ".csv": ("csv", "text/csv"),
 }
+TEXT_SUFFIXES = {".txt", ".csv"}  # no magic bytes: text is told by having no NUL byte
 OOXML_MAIN_PART = {".docx": "word/document.xml", ".pptx": "ppt/presentation.xml", ".xlsx": "xl/workbook.xml"}
 # OOXML is a ZIP container: magic bytes may read as plain zip or any Office type; step 6 decides.
 ZIP_MIMES = {"application/zip", *(FILE_TYPES[suffix][1] for suffix in OOXML_MAIN_PART)}
@@ -131,7 +134,7 @@ def check_extension(name: str) -> str:
         raise AppError(
             400,
             "unsupported_file_type",
-            "Only .pdf, .pptx, .docx, .xlsx, .png, .jpg, .jpeg and .webp files are accepted.",
+            "Only .pdf, .pptx, .docx, .xlsx, .png, .jpg, .jpeg, .webp, .txt and .csv files are accepted.",
         )
     return suffix
 
@@ -195,11 +198,16 @@ def _copy_to(path: Path, stream: BinaryIO, max_bytes: int) -> tuple[str, int]:
 
 
 def _check_magic(path: Path, suffix: str) -> None:
-    """Step 5: the leading bytes must agree with the extension."""
+    """Step 5: the leading bytes must agree with the extension. Text has no magic bytes: a .txt or
+    .csv must hold no NUL byte anywhere, which every binary format (and UTF-16) does early on."""
     with path.open("rb") as file:
         head = file.read(8192)
-    if head.startswith(OLE2_MAGIC):
-        raise _legacy_format()
+        if head.startswith(OLE2_MAGIC):
+            raise _legacy_format()
+        if suffix in TEXT_SUFFIXES:
+            if b"\0" in head or any(b"\0" in chunk for chunk in iter(lambda: file.read(MIB), b"")):
+                raise _content_mismatch()
+            return
     kind = filetype.guess(head)
     accepted = ZIP_MIMES if suffix in OOXML_MAIN_PART else {FILE_TYPES[suffix][1]}
     if kind is None or kind.mime not in accepted:
@@ -207,12 +215,13 @@ def _check_magic(path: Path, suffix: str) -> None:
 
 
 def _check_structure(path: Path, suffix: str, settings: Settings) -> None:
-    """Steps 6-7: open the file the way the extractors will, then look for active content."""
+    """Steps 6-7: open the file the way the extractors will, then look for active content. Text
+    has neither: its extractor decodes it."""
     if suffix == ".pdf":
         _check_pdf(path, settings.max_pdf_pages)
     elif suffix in OOXML_MAIN_PART:
         _check_ooxml(path, OOXML_MAIN_PART[suffix], settings.max_ooxml_uncompressed_mb * MIB)
-    else:
+    elif suffix in PIL_FORMATS:
         _check_image(path, PIL_FORMATS[suffix])
 
 

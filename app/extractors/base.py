@@ -28,6 +28,7 @@ class ExtractedTable:
     rows: list[list[str]]
     lead_in: str  # text printed just before the table (caption, intro sentence)
     locator: dict
+    records: bool = False  # chunked as `Column: value` lines, not Markdown (a wide CSV)
 
 
 @dataclass

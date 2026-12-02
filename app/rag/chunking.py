@@ -82,4 +82,15 @@ def _batches(rows: list[str], fixed: int, limit: int) -> list[list[str]]:
 
 def _row(cells: list[str]) -> str:
     """One Markdown row: each cell on one line, `|` escaped."""
-    return "| " + " | ".join(" ".join(_CONTROL.sub(" ", cell).split()).replace("|", "\\|") for cell in cells) + " |"
+    return "| " + " | ".join(_cell(cell).replace("|", "\\|") for cell in cells) + " |"
+
+
+def _record(header: list[str], cells: list[str]) -> str:
+    """One row as `Column: value` pairs on one line, empty cells left out: in a wide table every
+    value stays next to its column name."""
+    return "; ".join(f"{_cell(name)}: {_cell(cell)}" for name, cell in zip(header, cells) if _cell(cell))
+
+
+def _cell(text: str) -> str:
+    """A cell on one line: control characters and whitespace runs become single spaces."""
+    return " ".join(_CONTROL.sub(" ", text).split())

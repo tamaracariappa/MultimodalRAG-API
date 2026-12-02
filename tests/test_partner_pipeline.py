@@ -419,7 +419,7 @@ def test_cli_no_embed_makes_no_paid_call(tmp_path, report, settings, capsys):
 
 
 def test_cli_reports_refused_inputs(tmp_path, settings, capsys):
-    notes = tmp_path / "notes.txt"
+    notes = tmp_path / "notes.md"
     notes.write_text("hello", encoding="utf-8")
     out = tmp_path / "o.json"
     assert export(notes, "--document-id", "d", "--out", out, settings=settings, openai_client=FakeOpenAI()) == 1

@@ -98,6 +98,9 @@ def extract_partner_chunks(
         extraction, path, file_type, settings=settings, ai=ai, ctx=ctx, ocr_cap=ocr_cap, vision_cap=vision_cap, warnings=warnings
     )
     chunks = flat_chunks(filename, [*extraction.texts, *ocr_texts], extraction.tables, extraction.figures, described)
+    if file_type == "csv" and len(chunks) > settings.max_csv_chunks:  # rows were already capped while read
+        chunks = chunks[: settings.max_csv_chunks]
+        warnings.append(f"Only the first {settings.max_csv_chunks:,} chunks of {filename} were indexed (MAX_CSV_CHUNKS).")
     by_type = Counter(chunk.content_type for chunk in chunks)
     counts = {
         "units": extraction.units,
@@ -187,10 +190,14 @@ def _prose(filename: str, item: ExtractedText) -> list[str]:
 
 def _table(table: ExtractedTable) -> list[str]:
     """Whole rows, at most PARTNER_TABLE_CHARS per chunk; every chunk repeats the title line, the
-    header row and the separator."""
+    header row and the separator. A records table repeats the title line only: each of its rows is
+    one `Column: value; ...` line that names its own columns."""
     title = f"Table ({chunking.locator_label(table.locator)}): {' '.join(table.lead_in.split())}".rstrip()
-    head = "\n".join([title, chunking._row(table.header), "|" + "---|" * len(table.header)])
-    rows = [chunking._row(row) for row in table.rows]
+    if table.records:
+        head, rows = title, [chunking._record(table.header, row) for row in table.rows]
+    else:
+        head = "\n".join([title, chunking._row(table.header), "|" + "---|" * len(table.header)])
+        rows = [chunking._row(row) for row in table.rows]
     return ["\n".join([head, *batch]) for batch in chunking._batches(rows, len(head), PARTNER_TABLE_CHARS)]
 
 

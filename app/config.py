@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     max_ocr_pages_per_ingest: int = Field(50, ge=1)
     vision_concurrency: int = Field(8, ge=1)  # vision calls in flight per job (I/O-bound)
     pdf_find_tables: bool = True
+    max_csv_rows: int = Field(2000, ge=1)  # data rows read from a .csv; the rest is left with a warning
+    max_csv_chunks: int = Field(200, ge=1)  # chunks kept from a .csv
 
     upload_dir: Path = Path("uploads")
     max_upload_mb: int = Field(50, ge=1)

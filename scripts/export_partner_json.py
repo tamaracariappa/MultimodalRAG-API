@@ -2,7 +2,7 @@
 
     .venv\\Scripts\\python.exe -m scripts.export_partner_json report.pdf --document-id 6650f0c2e4b0a1b2c3d4e5f6 --out exports/report.json
 
-The input is a local .pdf, .docx, .pptx, .xlsx, .png, .jpg, .jpeg or .webp file, or a public
+The input is a local .pdf, .docx, .pptx, .xlsx, .png, .jpg, .jpeg, .webp, .txt or .csv file, or a public
 https URL (S3_ALLOWED_HOSTS), validated like a job's file. Nothing touches MongoDB: the run's
 api_usage rows are appended to USAGE_FALLBACK_PATH (replay them into
 DOCUMENTATION_<tenantId>.api_usage with mongoimport).

@@ -1,6 +1,6 @@
 # Multimodal Extraction & Embedding Worker
 
-A BullMQ worker service (`python -m app.worker`, run under `pm2`) that turns **PDF** (scanned pages are OCR'd automatically), **PNG/JPEG/WebP**, **Word (.docx)**, **PowerPoint (.pptx)** and **Excel (.xlsx)** files into rows of the partner's `document_vector_embeddings` collection (OpenAI `text-embedding-3-small`, 1536 dimensions), and writes a `gpt-4o-mini` summary of each document. Figures and scanned pages are described by a vision model first, so they are searchable too. There is no HTTP API.
+A BullMQ worker service (`python -m app.worker`, run under `pm2`) that turns **PDF** (scanned pages are OCR'd automatically), **PNG/JPEG/WebP**, **Word (.docx)**, **PowerPoint (.pptx)**, **Excel (.xlsx)**, **plain text (.txt)** and **CSV (.csv)** files into rows of the partner's `document_vector_embeddings` collection (OpenAI `text-embedding-3-small`, 1536 dimensions), and writes a `gpt-4o-mini` summary of each document. Figures and scanned pages are described by a vision model first, so they are searchable too. There is no HTTP API.
 
 ## How a job runs
 

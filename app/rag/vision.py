@@ -61,9 +61,8 @@ def enrich(
     for figure in sorted(extraction.figures, key=lambda figure: figure.area, reverse=True):
         largest.setdefault(figure.image_hash, figure)
     todo = list(largest.items())[:vision_cap]
-    render = RENDER[file_type]
     calls: list[Call] = [partial(_transcribe, ai, path, page) for page in pages]
-    calls += [partial(_describe, ai, render, path, figure) for _, figure in todo]
+    calls += [partial(_describe, ai, RENDER[file_type], path, figure) for _, figure in todo]  # no figure, no renderer
     results = _attempt(calls, settings.vision_concurrency, ctx)
 
     texts: list[ExtractedText] = []

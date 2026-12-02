@@ -65,6 +65,10 @@ def refused(settings, filename, content, status=400):
         ("photo.webp", lambda: image_bytes("WEBP"), "image"),
         ("goto.pdf", lambda: pdf_with_open_action("[PAGE 0 R/Fit]", link=True), "pdf"),
         ("goto-action.pdf", lambda: pdf_with_open_action("<</S/GoTo/D[PAGE 0 R/Fit]>>"), "pdf"),
+        ("notes.txt", lambda: "Café notes\r\nline two\x0c\n".encode(), "txt"),
+        ("latin-1.TXT", lambda: "Café".encode("latin-1"), "txt"),
+        ("bmi.csv", lambda: b"BMI,Weight\n22.5,70\n", "csv"),  # "BM" would read as a bitmap's magic bytes
+        ("bom.csv", lambda: b"\xef\xbb\xbfName,Age\nAda,36\n", "csv"),
     ],
 )
 def test_allowlisted_and_benign_files_are_accepted(settings, filename, build, file_type):
@@ -79,8 +83,13 @@ REJECTED = [
     ("legacy.doc", OLE2_BYTES, "legacy_office_format", {}),
     ("legacy.ppt", OLE2_BYTES, "legacy_office_format", {}),
     ("legacy.xls", OLE2_BYTES, "legacy_office_format", {}),
-    ("notes.txt", b"plain text", "unsupported_file_type", {}),
+    ("notes.md", b"plain text", "unsupported_file_type", {}),
     ("bundle.zip", zip_bytes({"a.txt": b"x"}), "unsupported_file_type", {}),
+    ("png-named.txt", image_bytes("PNG"), "content_type_mismatch", {}),
+    ("utf-16.csv", "a,b\n".encode("utf-16"), "content_type_mismatch", {}),
+    ("nul-after-the-head.txt", b"x" * 9000 + b"\x00", "content_type_mismatch", {}),
+    ("ole2-named.txt", OLE2_BYTES, "legacy_office_format", {}),
+    ("empty.csv", b"", "empty_file", {}),
     ("README", b"plain text", "unsupported_file_type", {}),
     ("ole2-named.docx", OLE2_BYTES, "legacy_office_format", {}),
     ("text-named.pdf", b"plain text renamed", "content_type_mismatch", {}),
