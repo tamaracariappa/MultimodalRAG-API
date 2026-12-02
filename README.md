@@ -17,10 +17,10 @@ Every job writes only to the tenant's database, `DOCUMENTATION_<tenantId>` (`TEN
 | `documents` | only `embeddingStatus`, `documentParsedStatus`, `embeddingSkipReason` and `summary`, and only while `isDeleted` is not `true`. Rows are never inserted or deleted. |
 | `api_usage` | one row per OpenAI call: `tenantId`, `documentId`, `model`, `operation` (`embedding`, `vision_summary`, `ocr`, `summary`), `input_tokens`, `output_tokens`, `total_tokens`, `estimated_cost_usd`, `status`, `date` (UTC `YYYY-MM-DD`), `ts` |
 
-A job runs in four phases. MongoDB is connected only inside a phase that reads or writes it, and each connection is closed right after:
+A job runs in four phases. Every job shares the worker's one MongoDB client (a small TLS pool made at startup and closed at shutdown), so no job pays the connection handshakes:
 
 1. **Start**: the `documents` row must exist and not be deleted; it is marked `processing`.
-2. **Work, no connection open**: download the file from S3, validate it, extract text, tables and figures, OCR scanned pages, describe figures, embed the chunks and summarise the document. The `api_usage` rows are buffered in memory.
+2. **Work, no database access**: download the file from S3, validate it, extract text, tables and figures, then OCR scanned pages and describe figures in one pool of `VISION_CONCURRENCY` calls, then embed the chunks and summarise the document at the same time. The `api_usage` rows are buffered in memory.
 3. **Commit**: replace the rows and mark the document `done`, save `summary` if it passed its quality gate, write the buffered `api_usage` rows.
 4. **On failure**: mark the document `skipped` or `failed` and write the buffered `api_usage` rows.
 

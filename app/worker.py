@@ -5,14 +5,14 @@ Two bullmq.Worker instances on one asyncio loop share one AIClient:
     queue BULLMQ_PDF_QUEUE   ("pdf-embedding") runs jobs named "embed-pdf"
     queue BULLMQ_IMAGE_QUEUE ("image-ocr")     runs jobs named "ocr-image"
 
-Each job runs run_job in a thread, so the loop keeps renewing BullMQ locks, in four phases.
-MongoDB is connected only inside a phase that reads or writes it (open_mongo), never while the
-file downloads, parses or waits on OpenAI:
+Each job runs run_job in a thread, so the loop keeps renewing BullMQ locks, in four phases. Every
+job uses the one MongoClient made at startup (mongo_client) and closed at shutdown, so no job pays
+the TLS and SCRAM handshakes:
 
 1. start: the documents row must exist and not be deleted; it is marked processing.
-2. work, no connection: download and validate the file, extract it, OCR scanned pages, describe
-   figures, embed the chunks and summarise the document. Every OpenAI call's api_usage row is
-   buffered in memory.
+2. work, no database access: download and validate the file, extract it, OCR scanned pages,
+   describe figures, then embed the chunks and summarise the document at the same time. Every
+   OpenAI call's api_usage row is buffered in memory.
 3. commit: replace the rows and mark the document done, save the summary when it passed its
    quality gate, write the buffered api_usage rows.
 4. on failure: mark the document skipped (a permanent rejection: BullMQ does not retry) or failed
@@ -30,6 +30,8 @@ import signal
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -39,14 +41,14 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from app.config import Settings
 from app.errors import AppError, RateLimitExceededError
 from app.rag.openai_client import AIClient
-from app.rag.partner_pipeline import document_summary, embed_partner_chunks, extract_partner_chunks
-from app.rag.usage import UsageContext, append_fallback, save_usage, usage_block
+from app.rag.partner_pipeline import PartnerChunk, document_summary, embed_partner_chunks, extract_partner_chunks
+from app.rag.usage import UsageContext, save_usage, usage_block
 from app.storage.partner_store import (
     OBJECT_ID_PATTERN,
     TENANT_ID_PATTERN,
     PartnerTenantStore,
     is_permanent_skip,
-    open_mongo,
+    mongo_client,
     tenant_db_name,
 )
 from app.validation.uploads import validate_url
@@ -97,15 +99,15 @@ def parse_payload(data: Any) -> BullMQJobPayload:
 
 
 def run_job(
-    payload: BullMQJobPayload, job_id: str, *, settings: Settings, ai: AIClient, cancelled: threading.Event
+    payload: BullMQJobPayload, job_id: str, *, settings: Settings, ai: AIClient, mongo: Any, cancelled: threading.Event
 ) -> dict[str, Any]:
-    """The blocking part of a job, run in a thread: phases 1-4 above. `cancelled` is set once
-    the job has timed out; the work then ends before committing. Temp files are removed by
-    validate_url and here, on success and on error."""
+    """The blocking part of a job, run in a thread: phases 1-4 above, on the shared `mongo`
+    client. `cancelled` is set once the job has timed out; the work then ends before committing.
+    Temp files are removed by validate_url and here, on success and on error."""
     tenant_id, document_id = payload.tenantId, payload.documentId
     ctx = UsageContext(tenant_id=tenant_id, document_id=document_id, job_id=job_id, client_tag="bullmq")
-    with open_mongo(settings) as client:
-        previous = PartnerTenantStore(client, tenant_id, settings).start(document_id)
+    store = PartnerTenantStore(mongo, tenant_id, settings)
+    previous = store.start(document_id)
     logger.info("[%s] job accepted, status=processing", document_id)
     try:
         upload = validate_url(payload.url, settings)
@@ -117,19 +119,16 @@ def run_job(
         logger.info("[%s] extracted %s chunks", document_id, len(result.chunks))
         if not result.chunks:
             raise AppError(400, "empty_extraction", "No text, table or figure could be extracted from the file.")
-        docs = embed_partner_chunks(result.chunks, document_id=document_id, ai=ai, ctx=ctx)
+        docs, summary = _embed_and_summarise(result.chunks, document_id, ai=ai, ctx=ctx)
         logger.info("[%s] embeddings generated (%s vectors)", document_id, len(docs))
-        summary = document_summary(result.chunks, ai=ai, ctx=ctx)
         logger.info("[%s] summary %s", document_id, "skipped" if summary is None else "ready")
         if cancelled.is_set():
             raise _timed_out(settings)
-        with open_mongo(settings) as client:
-            store = PartnerTenantStore(client, tenant_id, settings)
-            store.commit_embeddings(document_id, docs)
-            summary_saved = summary is not None and _save_summary(store, document_id, summary)
-            save_usage(ctx.records, store.insert_usage, settings.usage_fallback_path)
+        store.commit_embeddings(document_id, docs)
+        summary_saved = summary is not None and _save_summary(store, document_id, summary)
+        save_usage(ctx.records, store.insert_usage, settings.usage_fallback_path)
     except Exception as exc:
-        _record_failure(settings, tenant_id, document_id, exc, previous, ctx.records)
+        _record_failure(settings, mongo, tenant_id, document_id, exc, previous, ctx.records)
         raise
     logger.info("[%s] saved to %s (done)", document_id, tenant_db_name(settings, tenant_id))
     return {
@@ -140,6 +139,23 @@ def run_job(
         "counts": result.counts,
         "usage": usage_block(ctx.records),
     }
+
+
+def _embed_and_summarise(
+    chunks: list[PartnerChunk], document_id: str, *, ai: AIClient, ctx: UsageContext
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The embedding rows and the document summary at the same time: both only read the chunks.
+    Each call buffers its api_usage rows in its own context, merged into ctx.records afterwards,
+    embedding first, failures included. An embedding error is raised once the summary call has
+    ended too (document_summary never raises)."""
+    embedding_ctx, summary_ctx = replace(ctx, records=[]), replace(ctx, records=[])
+    try:
+        with ThreadPoolExecutor(2, thread_name_prefix="downstream") as pool:
+            embedding = pool.submit(embed_partner_chunks, chunks, document_id=document_id, ai=ai, ctx=embedding_ctx)
+            summary = pool.submit(document_summary, chunks, ai=ai, ctx=summary_ctx)
+            return embedding.result(), summary.result()
+    finally:
+        ctx.records.extend(embedding_ctx.records + summary_ctx.records)
 
 
 def _save_summary(store: PartnerTenantStore, document_id: str, summary: str) -> bool:
@@ -153,34 +169,38 @@ def _save_summary(store: PartnerTenantStore, document_id: str, summary: str) -> 
 
 
 def _record_failure(
-    settings: Settings, tenant_id: str, document_id: str, exc: Exception, previous: dict[str, Any], records: list[dict[str, Any]]
+    settings: Settings,
+    mongo: Any,
+    tenant_id: str,
+    document_id: str,
+    exc: Exception,
+    previous: dict[str, Any],
+    records: list[dict[str, Any]],
 ) -> None:
-    """Phase 4, never raising: a database that is down as well must not hide the job's error, and
-    the buffered rows then go to USAGE_FALLBACK_PATH."""
+    """Phase 4, never raising: a database that is down as well must not hide the job's error;
+    save_usage then appends the buffered rows to USAGE_FALLBACK_PATH. The tenant was checked when
+    the job started, so building its store cannot fail here."""
+    store = PartnerTenantStore(mongo, tenant_id, settings)
     try:
-        with open_mongo(settings) as client:
-            store = PartnerTenantStore(client, tenant_id, settings)
-            try:
-                if isinstance(exc, RateLimitExceededError):
-                    store.restore_status(document_id, previous)
-                elif is_permanent_skip(exc):
-                    store.mark_skipped(document_id, exc.code)
-                else:
-                    store.mark_failed(document_id)
-            except Exception:
-                logger.exception("Document %s: could not record the job's outcome", document_id)
-            save_usage(records, store.insert_usage, settings.usage_fallback_path)
+        if isinstance(exc, RateLimitExceededError):
+            store.restore_status(document_id, previous)
+        elif is_permanent_skip(exc):
+            store.mark_skipped(document_id, exc.code)
+        else:
+            store.mark_failed(document_id)
     except Exception:
-        logger.exception("Document %s: MongoDB was unreachable after the job failed", document_id)
-        append_fallback(records, settings.usage_fallback_path)
+        logger.exception("Document %s: could not record the job's outcome", document_id)
+    save_usage(records, store.insert_usage, settings.usage_fallback_path)
 
 
 def _timed_out(settings: Settings) -> AppError:
     return AppError(500, "job_timeout", f"The job ran longer than JOB_TIMEOUT_S ({settings.job_timeout_s:g} s).")
 
 
-def make_processor(queue: str, *, settings: Settings, ai: AIClient) -> Callable[[Job, str], Awaitable[dict[str, Any]]]:
-    """The bullmq processor of one queue."""
+def make_processor(
+    queue: str, *, settings: Settings, ai: AIClient, mongo: Any
+) -> Callable[[Job, str], Awaitable[dict[str, Any]]]:
+    """The bullmq processor of one queue; its jobs use the shared `mongo` client."""
     expected = job_names(settings)[queue]
 
     async def process(job: Job, token: str) -> dict[str, Any]:
@@ -198,7 +218,7 @@ def make_processor(queue: str, *, settings: Settings, ai: AIClient) -> Callable[
         }
         _log("start", fields)
         cancelled = threading.Event()
-        work = asyncio.to_thread(run_job, payload, str(job.id), settings=settings, ai=ai, cancelled=cancelled)
+        work = asyncio.to_thread(run_job, payload, str(job.id), settings=settings, ai=ai, mongo=mongo, cancelled=cancelled)
         try:
             result = await asyncio.wait_for(work, timeout=settings.job_timeout_s)
         except TimeoutError:
@@ -206,7 +226,7 @@ def make_processor(queue: str, *, settings: Settings, ai: AIClient) -> Callable[
             cancelled.set()
             error = _timed_out(settings)
             _log("timeout", fields | {"error": error.code}, logging.ERROR)
-            await asyncio.to_thread(_record_failure, settings, payload.tenantId, payload.documentId, error, {}, [])
+            await asyncio.to_thread(_record_failure, settings, mongo, payload.tenantId, payload.documentId, error, {}, [])
             raise UnrecoverableError(f"{error.code}: {error.detail}") from None
         except AppError as exc:
             # BullMQ keeps the failure's traceback in Redis: only our own message goes there, never
@@ -242,7 +262,7 @@ def sweep_temp_files(upload_dir: Path, older_than_s: float) -> int:
 
 async def main(settings: Settings | None = None, *, openai_client: Any = None, stop: asyncio.Event | None = None) -> None:
     """Run both workers until SIGINT, SIGTERM or `stop`; the keyword arguments are test seams.
-    No MongoDB connection is opened here: each job phase opens and closes its own."""
+    One MongoClient serves every job; it is closed after the workers, once running jobs end."""
     settings = settings or Settings()
     logging.basicConfig(level=settings.log_level.upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     logging.getLogger("httpx").setLevel(logging.WARNING)  # its INFO request lines print the presigned file URL
@@ -250,12 +270,13 @@ async def main(settings: Settings | None = None, *, openai_client: Any = None, s
     if removed:
         logger.info("Removed %s temp file(s) left by an earlier run", removed)
     ai = AIClient(settings, openai_client)
+    mongo = mongo_client(settings)
     stop = stop or asyncio.Event()
     workers: list[Worker] = []
     try:
         _install_signal_handlers(stop)
         for queue in job_names(settings):
-            workers.append(Worker(queue, make_processor(queue, settings=settings, ai=ai), worker_options(settings)))
+            workers.append(Worker(queue, make_processor(queue, settings=settings, ai=ai, mongo=mongo), worker_options(settings)))
         logger.info(
             "Listening on %s at redis %s:%s (prefix %s, concurrency %s per queue, job timeout %ss)",
             ", ".join(job_names(settings)),
@@ -271,6 +292,7 @@ async def main(settings: Settings | None = None, *, openai_client: Any = None, s
         for outcome in await asyncio.gather(*(worker.close() for worker in workers), return_exceptions=True):
             if isinstance(outcome, BaseException):
                 logger.error("A worker did not close cleanly: %s", type(outcome).__name__)
+        mongo.close()
 
 
 def _install_signal_handlers(stop: asyncio.Event) -> None:

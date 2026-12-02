@@ -1,6 +1,8 @@
 """FakeOpenAI (PLAN.md §6.0): replays queued results built from real SDK types and records every
 request, so a renamed SDK field breaks these tests instead of production."""
 
+import threading
+from dataclasses import dataclass
 from functools import partial
 from types import SimpleNamespace
 from typing import Any
@@ -35,26 +37,54 @@ SUMMARY = (
 )
 
 
+@dataclass(frozen=True)
+class Routed:
+    endpoint: str
+    result: Any
+
+
+def on(endpoint: str, result: Any) -> Routed:
+    """Queue `result` (an exception or a callable, which fit any endpoint) for `endpoint` only."""
+    return Routed(endpoint, result)
+
+
 class FakeOpenAI:
-    """Stands in for openai.OpenAI. Each call pops the next queued result, returning a response or
-    raising an exception; `calls` keeps (endpoint, kwargs) for request-shape assertions."""
+    """Stands in for openai.OpenAI. Each call takes the first queued result its endpoint can
+    answer, returning a response or raising an exception: a response type of another endpoint,
+    or a result routed with `on`, waits for its own calls, so calls running at the same time
+    stay deterministic. `calls` keeps (endpoint, kwargs) for request-shape assertions."""
 
     def __init__(self, *results: Any) -> None:
         self.results = list(results)
         self.calls: list[tuple[str, dict[str, Any]]] = []
+        self._lock = threading.Lock()
         self.embeddings = SimpleNamespace(create=partial(self._handle, "embeddings.create"))
         self.responses = SimpleNamespace(create=partial(self._handle, "responses.create"))
         self.chat = SimpleNamespace(completions=SimpleNamespace(create=partial(self._handle, "chat.completions.create")))
 
     def _handle(self, endpoint: str, **kwargs: Any) -> Any:
-        self.calls.append((endpoint, kwargs))
-        assert self.results, f"unexpected OpenAI call: {endpoint}"
-        result = self.results.pop(0)
-        if callable(result):  # builds the result from the request, like embed_inputs
+        with self._lock:
+            self.calls.append((endpoint, kwargs))
+            index = next((i for i, result in enumerate(self.results) if _endpoint(result) in (None, endpoint)), None)
+            assert index is not None, f"unexpected OpenAI call: {endpoint}"
+            result = self.results.pop(index)
+        if isinstance(result, Routed):
+            result = result.result
+        if callable(result):  # builds the result from the request, like embed_inputs; unlocked, so it may wait
             result = result(**kwargs)
         if isinstance(result, BaseException):
             raise result
         return result
+
+
+def _endpoint(result: Any) -> str | None:
+    """The endpoint a queued result answers; None for any (an exception or a callable)."""
+    if isinstance(result, Routed):
+        return result.endpoint
+    if result is embed_inputs:
+        return "embeddings.create"
+    types = ((CreateEmbeddingResponse, "embeddings.create"), (Response, "responses.create"), (ChatCompletion, "chat.completions.create"))
+    return next((endpoint for cls, endpoint in types if isinstance(result, cls)), None)
 
 
 def response_usage(

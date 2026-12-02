@@ -6,13 +6,11 @@
   only on a row that is not isDeleted. A documents row is never inserted or deleted.
 - api_usage: the job's ledger rows, inserted.
 
-open_mongo connects for one job phase and closes right after, so no connection is held while a
-file downloads, parses or waits on OpenAI.
+The worker makes one client at startup (mongo_client), shares it across jobs and closes it at
+shutdown: its small pool keeps the TLS and SCRAM handshakes off every job.
 """
 
 import re
-from collections.abc import Iterator
-from contextlib import contextmanager
 from typing import Any
 
 import certifi
@@ -36,21 +34,18 @@ LIVE = {"isDeleted": {"$ne": True}}
 STATUS_FIELDS = ("embeddingStatus", "embeddingSkipReason")  # what start() replaces
 
 
-@contextmanager
-def open_mongo(settings: Settings) -> Iterator[MongoClient]:
-    """A short-lived client for one job phase, closed on the way out whatever happens."""
-    client = MongoClient(
+def mongo_client(settings: Settings) -> MongoClient:
+    """The worker's one client (thread-safe, pooled): made at startup, used by every job, closed
+    at shutdown. Making it does not wait for the cluster; the first operation does."""
+    return MongoClient(
         settings.mongodb_uri,
         tlsCAFile=certifi.where(),
         serverSelectionTimeoutMS=5000,
+        connectTimeoutMS=5000,
         tz_aware=True,
-        maxPoolSize=2,
+        maxPoolSize=5,
         appname="multimodal-rag-worker",
     )
-    try:
-        yield client
-    finally:
-        client.close()
 
 
 def tenant_db_name(settings: Settings, tenant_id: str) -> str:
@@ -76,7 +71,7 @@ def is_permanent_skip(exc: BaseException) -> bool:
 
 
 class PartnerTenantStore:
-    """One tenant's collections on an open client (see open_mongo)."""
+    """One tenant's collections on the shared client (see mongo_client)."""
 
     def __init__(self, client: Any, tenant_id: str, settings: Settings) -> None:
         db = client[tenant_db_name(settings, tenant_id)]

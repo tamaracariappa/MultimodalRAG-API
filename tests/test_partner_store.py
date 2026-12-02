@@ -1,8 +1,9 @@
-"""PartnerTenantStore and open_mongo: DOCUMENTATION_<tenantId> routing, the job's start, failure
+"""PartnerTenantStore and mongo_client: DOCUMENTATION_<tenantId> routing, the job's start, failure
 marks that land only while processing, the summary, the commit guard and its transaction
-fallback, api_usage inserts and short-lived connections. mongomock throughout."""
+fallback, api_usage inserts and the worker's one client. mongomock throughout."""
 
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import certifi
 import pytest
@@ -11,7 +12,7 @@ from pymongo.errors import BulkWriteError, OperationFailure
 
 from app.errors import AppError, RateLimitExceededError, UpstreamUnavailableError
 from app.storage import partner_store
-from app.storage.partner_store import PartnerTenantStore, is_permanent_skip, open_mongo, tenant_db_name
+from app.storage.partner_store import PartnerTenantStore, is_permanent_skip, mongo_client, tenant_db_name
 from factories import make_settings
 
 DOC_ID = "6650f0c2e4b0a1b2c3d4e5f6"
@@ -306,39 +307,18 @@ def test_permanent_rejections_are_skipped_and_the_rest_retried(exc, permanent):
     assert is_permanent_skip(exc) is permanent
 
 
-# --- open_mongo ---
+# --- mongo_client ---
 
 
-class RecordingClient:
-    made: list["RecordingClient"] = []
-
-    def __init__(self, uri, **options):
-        self.uri, self.options, self.closed = uri, options, False
-        RecordingClient.made.append(self)
-
-    def close(self):
-        self.closed = True
-
-
-@pytest.fixture
-def recording(monkeypatch):
-    RecordingClient.made = []
-    monkeypatch.setattr(partner_store, "MongoClient", RecordingClient)
-    return RecordingClient.made
-
-
-def test_open_mongo_makes_a_small_tls_client_and_always_closes_it(settings, recording):
-    with open_mongo(settings) as client:
-        assert not client.closed
-    with pytest.raises(RuntimeError), open_mongo(settings):
-        raise RuntimeError("the phase failed")
-    first, second = recording
-    assert first.closed and second.closed
-    assert first.uri == settings.mongodb_uri
-    assert first.options == {
+def test_mongo_client_is_one_small_tls_pool_with_short_timeouts(settings, monkeypatch):
+    monkeypatch.setattr(partner_store, "MongoClient", lambda uri, **options: SimpleNamespace(uri=uri, options=options))
+    client = mongo_client(settings)
+    assert client.uri == settings.mongodb_uri
+    assert client.options == {
         "tlsCAFile": certifi.where(),
         "serverSelectionTimeoutMS": 5000,
+        "connectTimeoutMS": 5000,
         "tz_aware": True,
-        "maxPoolSize": 2,
+        "maxPoolSize": 5,
         "appname": "multimodal-rag-worker",
     }
