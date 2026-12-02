@@ -64,8 +64,8 @@ def _check_url(url: str, allowed_hosts: str) -> SplitResult:
     allowed = [name.strip().strip(".").lower() for name in allowed_hosts.split(",") if name.strip().strip(".")]
     if not allowed:
         raise _refused("S3_ALLOWED_HOSTS is empty: public URL fetches are disabled.")
-        if not url or len(url) > MAX_URL_CHARS or any(unicodedata.category(char) == "Cc" for char in url):
-            raise _refused("The URL is empty, too long, or contains control characters.")
+    if not url or len(url) > MAX_URL_CHARS or any(unicodedata.category(char) == "Cc" for char in url):
+        raise _refused("The URL is empty, too long, or contains control characters.")
 
     try:
         parts = urlsplit(url)

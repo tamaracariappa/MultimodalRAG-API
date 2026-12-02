@@ -73,7 +73,6 @@ def test_downloads_the_object_and_names_it_from_the_url(settings, upload_dir):
         "https://intranet/a.pdf",
         "https://nas.lan/a.pdf",
         "https://bucket.s3.amazonaws.com/docs/",
-        "https://bucket.s3.amazonaws.com/my report.pdf",
         " https://bucket.s3.amazonaws.com/a.pdf",
         "https://bucket.s3.amazonaws.com/a.pdf\n",
         "https://bucket.s3.amazonaws.com/a\x00.pdf",
@@ -98,7 +97,6 @@ def test_downloads_the_object_and_names_it_from_the_url(settings, upload_dir):
         "single-label",
         "private-lan-name",
         "no-file-name",
-        "space",
         "leading-space",
         "trailing-newline",
         "nul",
@@ -113,6 +111,12 @@ def test_unsafe_urls_are_refused_before_any_request(settings, upload_dir, url):
     server = Server()
     refused("url_not_allowed", url, upload_dir, settings, server)
     assert server.requests == []
+
+
+def test_a_space_in_the_file_name_is_allowed(settings, upload_dir):
+    server = Server()
+    path, filename = fetch_public_url("https://bucket.s3.amazonaws.com/my report.pdf", upload_dir, settings, http_client=server.client())
+    assert (filename, path.read_bytes(), server.requests) == ("my report.pdf", BODY, ["HEAD", "GET"])
 
 
 @pytest.mark.parametrize("allowed", ["", " , . "], ids=["unset", "only-separators"])
