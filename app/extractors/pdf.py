@@ -64,6 +64,9 @@ def extract(path: Path, filename: str, settings: Settings) -> Extraction:
                 text, page_tables, page_records, ocr = _page(
                     document[number], page_images[number], repeated, settings.pdf_find_tables, skips
                 )
+                # MuPDF's object store keeps decoded images and fonts up to 256 MB by default, half
+                # of a 512 MiB pod: emptied after every page, a long PDF never fills it.
+                pymupdf.TOOLS.store_shrink(100)
             texts += [text] if text else []
             tables += page_tables
             records += page_records
@@ -103,9 +106,12 @@ def _page(
     blocks = [block for block in page.get_text("blocks") if block[_BLOCK_TYPE] == _TEXT_BLOCK]
     if _needs_ocr(page, infos, blocks):
         return None, [], [], OcrPageCandidate(number, number, {"page": number})
+    # The line finder builds tables from drawn rulings and a vector figure is drawn paths: a page
+    # without drawings (prose) needs neither pass, and the finder's per-character scan is the cost.
+    has_drawings = bool(page.get_cdrawings())
     # use_layout=False: by default PyMuPDF 2.2 loads its ONNX layout model and runs it on every
     # page, seconds each on a fraction of a CPU. The line-based finder alone keeps ruled tables.
-    found = page.find_tables(use_layout=False).tables if find_tables else []
+    found = page.find_tables(use_layout=False).tables if find_tables and has_drawings else []
     boxes = [table.bbox for table in found]
     blocks = [block for block in blocks if not _inside(block, boxes)]
     tables = []
@@ -121,7 +127,8 @@ def _page(
     # is its rulings or its frame, not a figure of its own.
     excluded = [*boxes, *(info["bbox"] for info in infos)]
     records = figures.raster_figures(page, infos, repeated, skips)
-    records += figures.vector_figures(page, excluded, skips, dpi=VECTOR_DRAWING_DPI)
+    if has_drawings:
+        records += figures.vector_figures(page, excluded, skips, dpi=VECTOR_DRAWING_DPI)
     for record in records:
         record.update(page_number=number, caption=_caption(blocks, record["bbox"], CAPTION_CHARS))
     return (ExtractedText(number, text, {"page": number}) if text else None), tables, records, None

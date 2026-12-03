@@ -3,12 +3,14 @@ fallback label, the PDF_FIND_TABLES switch, page locators and figure rendering."
 
 import io
 
+import pymupdf
 import pytest
 from PIL import Image
 
-from app.extractors import pdf
+from app.extractors import figures, pdf
 from app.rag.partner_pipeline import flat_chunks
-from factories import TABLE_ROWS, make_settings, report_pdf_bytes, soft_mask_pdf_bytes
+from app.validation.uploads import MUPDF_LOCK
+from factories import TABLE_ROWS, make_settings, pdf_bytes, report_pdf_bytes, soft_mask_pdf_bytes
 
 
 @pytest.fixture
@@ -27,6 +29,41 @@ def scan(tmp_path):
 
 def extract(path, **overrides):
     return pdf.extract(path, path.name, make_settings(path.parent, **overrides))
+
+
+def calls(monkeypatch, owner, name):
+    """The 1-based page and keyword arguments of every owner.name call; each call still runs."""
+    seen = []
+    original = getattr(owner, name)
+
+    def spy(page, *args, **kwargs):
+        seen.append((page.number + 1, kwargs))
+        return original(page, *args, **kwargs)
+
+    monkeypatch.setattr(owner, name, spy)
+    return seen
+
+
+def test_pages_without_drawings_skip_the_table_and_vector_passes(tmp_path, monkeypatch):
+    tables, vectors = calls(monkeypatch, pymupdf.Page, "find_tables"), calls(monkeypatch, figures, "vector_figures")
+    path = tmp_path / "prose.pdf"
+    path.write_bytes(pdf_bytes(pages=3))
+    assert [text.text for text in extract(path).texts] == ["Page 1", "Page 2", "Page 3"]
+    assert tables == vectors == []
+
+
+def test_a_ruled_page_still_runs_the_line_finder_without_layout(report, monkeypatch):
+    tables = calls(monkeypatch, pymupdf.Page, "find_tables")
+    [table] = extract(report).tables
+    assert tables == [(1, {"use_layout": False}), (2, {"use_layout": False})]  # page 2 draws a bar chart
+    assert (table.unit, table.header, table.rows) == (1, TABLE_ROWS[0], TABLE_ROWS[1:])
+
+
+def test_the_mupdf_store_is_emptied_under_the_lock_after_every_page(report, monkeypatch):
+    shrinks = []
+    monkeypatch.setattr(pymupdf.TOOLS, "store_shrink", lambda percent: shrinks.append((percent, MUPDF_LOCK.locked())))
+    extract(report)
+    assert shrinks == [(100, True), (100, True)]
 
 
 def test_pages_tables_and_figures_carry_their_locators(report):
