@@ -72,13 +72,31 @@ def prepare_for_vision(data: bytes) -> tuple[bytes, str]:
 
 def _normalised(data: bytes, max_edge: int) -> tuple[Image.Image, bool]:
     """Decoded in memory, so the stored original is never written: EXIF rotation applied, long
-    edge cut to max_edge, transparency flattened onto white. Also says whether it was a JPEG."""
+    edge cut to max_edge, transparency flattened onto white. Also says whether it was a JPEG.
+
+    Every vision worker queues behind this on vision._PIXELS, and it holds the largest buffers of a
+    512 MiB pod, so the image shrinks before any copy it can: no full-size RGBA conversion, a large
+    JPEG decoded at 1/2 to 1/8 scale, and every replaced image closed at once."""
     with Image.open(io.BytesIO(data)) as image:
         is_jpeg = image.format == "JPEG"
-        rgba = ImageOps.exif_transpose(image).convert("RGBA")
-    rgba.thumbnail((max_edge, max_edge))
-    flat = Image.new("RGB", rgba.size, "white")
-    flat.paste(rgba, mask=rgba.getchannel("A"))
+        image.draft(None, (max_edge, max_edge))  # JPEG only; a no-op unless both edges are 2x max_edge
+        ImageOps.exif_transpose(image, in_place=True)
+    transparent = image.has_transparency_data
+    if image.mode not in ("RGB", "L", "CMYK", "RGBA", "LA") or "transparency" in image.info:
+        # Resizing reads "P" and "1" nearest-neighbour, and a "transparency" key names exact pixel
+        # values a resize would blur: such an image converts at full size, before the shrink.
+        full = image
+        image = full.convert("RGBA" if transparent else "RGB")
+        full.close()
+    image.thumbnail((max_edge, max_edge))
+    if transparent:
+        flat = Image.new("RGB", image.size, "white")
+        flat.paste(image, mask=image)  # an "RGBA" or "LA" mask is its alpha band
+    elif image.mode != "RGB":
+        flat = image.convert("RGB")
+    else:
+        return image, is_jpeg
+    image.close()
     return flat, is_jpeg
 
 

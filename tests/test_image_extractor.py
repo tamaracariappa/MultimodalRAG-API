@@ -6,7 +6,7 @@ import io
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageOps
 
 from app.errors import AppError
 from app.extractors import image
@@ -102,3 +102,35 @@ def test_transparency_is_flattened_on_white():
 def test_large_images_are_downscaled_for_vision():
     vision = opened(prepare_for_vision(image_bytes("PNG", (3000, 1000)))[0])
     assert vision.width == VISION_MAX_EDGE and abs(vision.height - 683) <= 1
+
+
+def test_an_oversized_jpeg_decodes_at_reduced_scale_and_still_turns_upright(monkeypatch):
+    decoded = []
+    transpose = ImageOps.exif_transpose
+
+    def spy(image, **kwargs):
+        decoded.append(image.size)
+        return transpose(image, **kwargs)
+
+    monkeypatch.setattr(ImageOps, "exif_transpose", spy)
+    data, mime = prepare_for_vision(exif_jpeg_bytes((4400, 4100), orientation=6))
+    assert decoded == [(2200, 2050)]  # JPEG draft: half scale, the 18 MP original is never in memory
+    assert (mime, opened(data).format, opened(data).size) == ("image/jpeg", "JPEG", (1908, VISION_MAX_EDGE))
+
+
+def palette_png_bytes(size):
+    """A palette PNG: left half index 0 (black, made transparent by tRNS), right half red."""
+    image = Image.new("P", size, 0)
+    image.putpalette([0, 0, 0, 255, 0, 0])
+    image.paste(1, (size[0] // 2, 0, size[0], size[1]))
+    buffer = io.BytesIO()
+    image.save(buffer, "PNG", transparency=0)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("data", [rgba_png_bytes((3000, 1000)), palette_png_bytes((3000, 1000))], ids=["rgba", "palette-trns"])
+def test_oversized_transparency_is_flattened_on_white_at_the_vision_size(data):
+    data, mime = prepare_for_vision(data)
+    flat = opened(data)
+    assert (mime, flat.format, flat.mode, flat.size) == ("image/png", "PNG", "RGB", (VISION_MAX_EDGE, 683))
+    assert (flat.getpixel((100, 300)), flat.getpixel((1900, 300))) == ((255, 255, 255), (255, 0, 0))
