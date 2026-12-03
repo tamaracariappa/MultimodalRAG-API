@@ -105,6 +105,15 @@ def test_chunks_follow_the_page_then_text_table_figure():
     ]
 
 
+def test_a_repeated_chunk_is_kept_once_per_page_and_renumbered():
+    logos = [figure(1, {"page": 1}, "Acme logo"), figure(1, {"page": 1}, "Acme logo"), figure(2, {"page": 2}, "Acme logo")]
+    chunks = pp.flat_chunks("r.pdf", [], [], logos, [("k", "", "failed")] * 3)
+    assert [(chunk.chunk_number, chunk.page, chunk.chunk_data) for chunk in chunks] == [
+        (0, 1, "Figure (page 1): Caption: Acme logo"),
+        (1, 2, "Figure (page 2): Caption: Acme logo"),  # same caption, another page: its own chunk
+    ]
+
+
 # --- extract_partner_chunks ---
 
 

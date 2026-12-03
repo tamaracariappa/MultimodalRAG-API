@@ -127,7 +127,13 @@ def flat_chunks(
         for figure, (_, summary, _) in zip(figures, described, strict=True)
     ]
     pieces.sort(key=lambda piece: (piece[0], KIND_ORDER[piece[1]]))
-    return [PartnerChunk(number, data, kind, unit, locator) for number, (unit, kind, locator, data) in enumerate(pieces)]
+    seen: set[str] = set()
+    unique = []
+    for piece in pieces:
+        if piece[3] not in seen:
+            seen.add(piece[3])
+            unique.append(piece)
+    return [PartnerChunk(number, data, kind, unit, locator) for number, (unit, kind, locator, data) in enumerate(unique)]
 
 
 def embed_partner_chunks(
