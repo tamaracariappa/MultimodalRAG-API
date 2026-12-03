@@ -126,11 +126,11 @@ def test_embed_rejects_vectors_of_the_wrong_length_after_recording_them(settings
 @pytest.mark.parametrize(
     ("overrides", "reasoning"),
     [
-        ({}, {"reasoning": {"effort": "minimal"}}),
+        ({}, {"reasoning": {"effort": "none"}}),
         ({"vision_reasoning_effort": None}, {}),
         ({"vision_reasoning_effort": "low"}, {"reasoning": {"effort": "low"}}),
     ],
-    ids=["default-minimal", "no-effort", "effort"],
+    ids=["default-none", "no-effort", "effort"],
 )
 def test_summarize_figure_request_and_row(make, monkeypatch, overrides, reasoning):
     monkeypatch.delenv("VISION_REASONING_EFFORT", raising=False)  # the code default, not the shell's
