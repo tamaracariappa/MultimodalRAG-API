@@ -123,10 +123,19 @@ def test_embed_rejects_vectors_of_the_wrong_length_after_recording_them(settings
     assert (row["status"], row["error_type"], row["input_tokens"]) == ("error", "dimension_mismatch", 4)
 
 
-@pytest.mark.parametrize(("effort", "reasoning"), [(None, {}), ("low", {"reasoning": {"effort": "low"}})], ids=["no-effort", "effort"])
-def test_summarize_figure_request_and_row(make, effort, reasoning):
+@pytest.mark.parametrize(
+    ("overrides", "reasoning"),
+    [
+        ({}, {"reasoning": {"effort": "minimal"}}),
+        ({"vision_reasoning_effort": None}, {}),
+        ({"vision_reasoning_effort": "low"}, {"reasoning": {"effort": "low"}}),
+    ],
+    ids=["default-minimal", "no-effort", "effort"],
+)
+def test_summarize_figure_request_and_row(make, monkeypatch, overrides, reasoning):
+    monkeypatch.delenv("VISION_REASONING_EFFORT", raising=False)  # the code default, not the shell's
     usage = response_usage(2_000, cached=0, cache_write=1_000, ttl=(600, 400), output_tokens=300, reasoning=0)
-    ai, fake = build(make(vision_reasoning_effort=effort), text_response(" A bar chart. ", usage=usage))
+    ai, fake = build(make(**overrides), text_response(" A bar chart. ", usage=usage))
     ctx = UsageContext(**CONTEXT)
 
     summary = ai.summarize_figure("data:image/webp;base64,AAAA", "Figure 2: Revenue", ctx=ctx)

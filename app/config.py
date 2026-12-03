@@ -37,7 +37,7 @@ class Settings(BaseSettings):
     embedding_dimensions: int = 1536
     vision_model: str = "gpt-6.1-terra"
     vision_detail: Literal["low", "high", "auto", "original"] = "high"
-    vision_reasoning_effort: ReasoningEffort | None = None
+    vision_reasoning_effort: ReasoningEffort | None = "minimal"
     ocr_model: str = ""  # scanned-page transcription; empty means VISION_MODEL
     summary_model: str = "gpt-4o-mini"  # documents.summary
     summary_temperature: float = Field(0.3, ge=0.0, le=2.0)

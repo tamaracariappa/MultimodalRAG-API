@@ -137,7 +137,7 @@ def test_empty_values_in_an_env_file_mean_defaults(tmp_path):
         encoding="utf-8",
     )
     settings = Settings(_env_file=env_file)
-    assert (settings.vision_reasoning_effort, settings.openai_pricing_json, settings.openai_timeout_s) == (None, "", 120)
+    assert (settings.vision_reasoning_effort, settings.openai_pricing_json, settings.openai_timeout_s) == ("minimal", "", 120)
 
 
 def test_worker_defaults(tmp_path):
