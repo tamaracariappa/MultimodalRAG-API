@@ -27,12 +27,16 @@ SECRET_RE = re.compile(r"sk-[A-Za-z0-9_*-]{6,}")
 
 VISION_PROMPT = """\
 Describe this figure so that it can be found by search and understood without the image.
-Name every labelled box, axis, arrow, legend entry and table cell using the exact wording
-printed in the image, and say what connects or leads to what. State the order of components
-in any stack, flow or pipeline, and the key values, units and trends of any chart.
+- For diagrams, charts, schematics, or tables: name every labelled box, axis, arrow, legend entry,
+  and table cell using exact printed wording; state component order, connections, key values, units, and trends.
+- For photographs or real-world scenes: describe the main subject and background clearly; name and count
+  distinct visible objects, vehicles, equipment, structures, and people, and transcribe any visible text,
+  markings, or signs.
+Only state what is visible. Never mention absent elements (do not write "no arrows, axes, or legends").
 No preamble, no speculation beyond what is shown.
 
 Text printed around the figure: {caption}"""
+
 
 # Scanned PDF pages.
 OCR_PROMPT = """\
