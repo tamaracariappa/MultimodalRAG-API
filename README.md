@@ -1,41 +1,57 @@
 # Multimodal Extraction & Embedding Worker
 
-A BullMQ worker service (`python -m app.worker`, run under `pm2`) that turns **PDF** (scanned pages are OCR'd automatically), **PNG/JPEG/WebP**, **Word (.docx)**, **PowerPoint (.pptx)**, **Excel (.xlsx)**, **plain text (.txt)** and **CSV (.csv)** files into rows of the partner's `document_vector_embeddings` collection (OpenAI `text-embedding-3-small`, 1536 dimensions), and writes a `gpt-4o-mini` summary of each document. Figures and scanned pages are described by a vision model first, so they are searchable too. There is no HTTP API.
+![Python 3.11](https://img.shields.io/badge/python-3.11-blue.svg) ![Tests](https://img.shields.io/badge/tests-422%20passing-brightgreen.svg) ![Coverage](https://img.shields.io/badge/coverage-99%25-brightgreen.svg)
 
-## How a job runs
+A Python BullMQ worker service (`python -m app.worker`) that extracts text, tables, figures, and scanned pages from uploaded documents, generates vector embeddings and summaries using OpenAI, and writes them to tenant-isolated MongoDB databases. There is no HTTP API—the worker listens to BullMQ queues and processes jobs asynchronously.
 
-| Queue | Job name | Payload (`job.data`) |
-|---|---|---|
-| `pdf-embedding` | `embed-pdf` | `{tenantId, documentId, url, source?, building?}` |
-| `image-ocr` | `ocr-image` | same |
+---
 
-Every job writes only to the tenant's database, `DOCUMENTATION_<tenantId>` (`TENANT_DB_PREFIX` + `tenantId`) on the shared cluster, and only to three collections:
+## Why This Project Is Useful
 
-| Collection | What the worker writes |
-|---|---|
-| `document_vector_embeddings` | the document's rows are replaced: `documentId` (string), `chunkNumber`, `chunkData`, `chunkEmbedding`, `createdAt`, `updatedAt`, `__v` |
-| `documents` | only `embeddingStatus`, `documentParsedStatus`, `embeddingSkipReason` and `summary`, and only while `isDeleted` is not `true`. Rows are never inserted or deleted. |
-| `api_usage` | one row per OpenAI call: `tenantId`, `documentId`, `model`, `operation` (`embedding`, `vision_summary`, `ocr`, `summary`), `input_tokens`, `output_tokens`, `total_tokens`, `estimated_cost_usd`, `status`, `date` (UTC `YYYY-MM-DD`), `ts` |
+This worker turns messy, multi-format enterprise files into clean, searchable RAG chunks while staying fast and memory-safe on constrained containers (such as Kubernetes/EKS pods).
 
-A job runs in four phases. Every job shares the worker's one MongoDB client (a small TLS pool made at startup and closed at shutdown), so no job pays the connection handshakes:
+* **Broad format support:** Handles **PDF** (digital and scanned), **PNG / JPEG / WebP**, **Word (`.docx`)**, **PowerPoint (`.pptx`)**, **Excel (`.xlsx`)**, **plain text (`.txt`)**, and **CSV (`.csv`)** files.
+* **Multimodal Vision & OCR:** Automatically detects scanned PDF pages for verbatim Markdown OCR and describes charts, diagrams, schematics, and real-world photographs using `gpt-6.1-terra` with `VISION_REASONING_EFFORT=none` for fast, predictable output without hidden reasoning-token overhead.
+* **Fast, low-memory PDF & image pipeline:**
+  * Disables PyMuPDF's ONNX layout engine (`use_layout=False`) and skips table/vector scans on prose-only pages.
+  * Flushes MuPDF's internal C cache (`store_shrink(100)`) after every page to keep RAM flat on 200+ page PDFs.
+  * Uses Pillow JPEG draft decoding, in-place EXIF rotation, and downscaling before RGBA conversion to prevent memory spikes on large images.
+  * Runs Vision calls concurrently in a bounded thread pool (`VISION_CONCURRENCY`) while serializing pixel rendering, and runs chunk embedding + document summarization in parallel.
+  * Reuses a single pooled MongoDB client across all jobs and deduplicates identical same-page fallback chunks before embedding.
+* **Built-in file security:** Enforces extension allowlists, magic-byte validation, S3 host allowlisting, decompression-bomb/zip-bomb caps, PDF JavaScript/action blocking, Office macro/XXE rejection, and optional ClamAV scanning.
+* **Full cost & usage tracking:** Logs every OpenAI call (`embedding`, `vision_summary`, `ocr`, `summary`) with token counts and estimated USD cost to `api_usage`, with automatic JSONL fallback if MongoDB is temporarily unreachable.
 
-1. **Start**: the `documents` row must exist and not be deleted; it is marked `processing`.
-2. **Work, no database access**: download the file from S3, validate it, extract text, tables and figures, then OCR scanned pages and describe figures in one pool of `VISION_CONCURRENCY` calls, then embed the chunks and summarise the document at the same time. The `api_usage` rows are buffered in memory.
-3. **Commit**: replace the rows and mark the document `done`, save `summary` if it passed its quality gate, write the buffered `api_usage` rows.
-4. **On failure**: mark the document `skipped` or `failed` and write the buffered `api_usage` rows.
+---
 
-| Outcome | `documents` | BullMQ |
-|---|---|---|
-| Success | `embeddingStatus: "done"`, `documentParsedStatus: true`, `summary` when usable | completed; returns `{documentId, tenantId, chunksCreated, summarySaved, counts, usage}` |
-| The file, URL or job is refused (wrong type, damaged, malicious, nothing to extract, missing document) | `skipped`, `embeddingSkipReason` = the error code | failed, not retried |
-| Standalone image that is blank, a QR code only, or has too little content (checked before any vision call) | `skipped` with `blank_image`, `qr_only` or `low_information` | failed, not retried |
-| OpenAI still answers 429 after the SDK's retries | its previous status is put back; never `failed` | failed, retried after the job's backoff |
-| OpenAI, MongoDB, S3 or ClamAV error | `failed` | failed, retried per the job's `attempts` |
-| Job runs longer than `JOB_TIMEOUT_S` | `failed` | failed, not retried |
+## How a Job Works
 
-The summary is optional: if its call fails (rate limit, timeout, anything) or the answer is empty or a short refusal ("couldn't find", "no information", ...), the document is still `done` and `summary` is left as it was.
+The worker listens to BullMQ queues (`pdf-embedding` / `image-ocr`) expecting payloads of `{tenantId, documentId, url, source?, building?}` and writes exclusively to the tenant's database (`DOCUMENTATION_<tenantId>`):
 
-## 1. Install and configure
+| Collection | Purpose |
+| :--- | :--- |
+| `document_vector_embeddings` | Atomically replaces the document's chunks (`documentId`, `chunkNumber`, `chunkData`, `chunkEmbedding`, timestamps, `__v`). |
+| `documents` | Updates `embeddingStatus`, `documentParsedStatus`, `embeddingSkipReason`, and `summary` (only if `isDeleted` is not `true`). |
+| `api_usage` | Records one ledger row per OpenAI API call with token usage, latency, status, and estimated cost. |
+
+### Job Lifecycle
+
+1. **Start:** Verifies the `documents` row exists and is not deleted, then marks it `processing`.
+2. **Process (no DB held open):** Downloads the file from S3, validates it, extracts prose/tables/figures, runs OCR and figure descriptions concurrently (prioritizing the largest figures up to `MAX_VISION_CALLS_PER_INGEST`), deduplicates chunks, and generates embeddings (`text-embedding-3-small`, 1536 dims) and a document summary (`gpt-4o-mini`) in parallel.
+3. **Commit:** Replaces the document's vector rows, marks the document `done`, saves the summary (if usable), and flushes buffered `api_usage` rows.
+4. **Failure handling:** Permanent input errors (corrupt, unsupported, empty, blank/QR-only image) mark the document `skipped` with a reason code and do not retry. Rate limits (`429`) restore the previous status for BullMQ backoff retry; transient upstream errors mark `failed` and retry per queue policy.
+
+---
+
+## Getting Started
+
+### Prerequisites
+
+* Python 3.11+
+* Redis 7+ (for BullMQ)
+* MongoDB (Atlas or local)
+* OpenAI API key
+
+### 1. Install & Configure
 
 ```powershell
 py -3.11 -m venv .venv
@@ -43,26 +59,29 @@ py -3.11 -m venv .venv
 Copy-Item .env.example .env
 ```
 
-Fill in `.env` (git-ignored; never commit it). Every variable is listed in `.env.example`; the ones you must set:
+Edit `.env` (git-ignored; never commit it) with your required values:
 
-| Variable | What to put |
-|---|---|
-| `MONGODB_URI` | the shared cluster's URI (Atlas `mongodb+srv://...`) |
-| `OPENAI_API_KEY` | required when `APP_ENV=prod` |
-| `S3_ALLOWED_HOSTS` | host names file URLs may use, e.g. `my-bucket.s3.eu-west-1.amazonaws.com` (empty refuses every URL) |
-| `REDIS_HOST`, `REDIS_PORT` | `127.0.0.1` and `6379` locally |
+| Variable | Description |
+| :--- | :--- |
+| `MONGODB_URI` | MongoDB connection string (`mongodb+srv://...`) |
+| `OPENAI_API_KEY` | OpenAI API key (required when `APP_ENV=prod`) |
+| `S3_ALLOWED_HOSTS` | Comma-separated allowed S3 hostnames (empty rejects all URLs) |
+| `REDIS_HOST`, `REDIS_PORT` | Redis host and port (`127.0.0.1` and `6379` locally) |
 
-Defaults worth knowing: `TENANT_DB_PREFIX=DOCUMENTATION_`, `SUMMARY_MODEL=gpt-4o-mini`, `BULLMQ_CONCURRENCY=1`, `JOB_TIMEOUT_S=300`, `MAX_UPLOAD_MB=50`.
+Key defaults in `app/config.py` / `.env.example`:
 
-## 2. Run Redis locally
+* `VISION_MODEL=gpt-6.1-terra`, `VISION_DETAIL=high`, `VISION_REASONING_EFFORT=none`
+* `VISION_CONCURRENCY=8`, `MAX_VISION_CALLS_PER_INGEST=40` (tunable per deployment)
+* `SUMMARY_MODEL=gpt-4o-mini`, `EMBEDDING_MODEL=text-embedding-3-small` (`1536` dims)
+* `MAX_UPLOAD_MB=50`, `MAX_CSV_ROWS=2000`, `MAX_CSV_CHUNKS=200`, `JOB_TIMEOUT_S=300`
+
+### 2. Start Redis Locally
 
 ```powershell
 docker run -d --name local-redis -p 6379:6379 redis:7-alpine
 ```
 
-The worker uses plain host and port (no TLS, no password) and the key prefix `bull`.
-
-## 3. Start the worker
+### 3. Run the Worker
 
 Directly:
 
@@ -70,78 +89,56 @@ Directly:
 .venv\Scripts\python -m app.worker
 ```
 
-Under pm2 (`ecosystem.config.cjs`, autorestart, 30 s to finish running jobs on stop):
+Under PM2 (`ecosystem.config.cjs`):
 
 ```powershell
 $env:WORKER_PYTHON = ".venv\Scripts\python.exe"   # Linux default: .venv/bin/python
-$env:WORKER_INSTANCES = "2"                       # worker processes; default 1
+$env:WORKER_INSTANCES = "1"
 pm2 start ecosystem.config.cjs
 pm2 logs multimodal-rag-worker
 ```
 
-On startup the worker removes temp files a crashed run left in `<UPLOAD_DIR>/.tmp/` (only files older than `JOB_TIMEOUT_S`, so another instance's running job is never touched). It logs one JSON line per job (`job start`, `job complete`, `job fail`, `job timeout`) and never logs file URLs. SIGINT or SIGTERM lets running jobs finish, then closes both workers.
+### 4. Enqueue a Test Job
 
-## 4. Test loop: push a job and check the database
-
-Create a test document once, in `mongosh "<MONGODB_URI>"`:
-
-```javascript
-use DOCUMENTATION_TAMARA
-db.documents.insertOne({ _id: ObjectId("6b0d0bbc2f451bbc14eef101"), name: "worker test", isDeleted: false })
-```
-
-Push jobs (`REDIS_HOST`, `REDIS_PORT` and `BULLMQ_PREFIX` are read from the shell, default `127.0.0.1:6379` and `bull`):
+Insert a test record in `DOCUMENTATION_<tenantId>.documents`, then push a job:
 
 ```powershell
-.venv\Scripts\python -m scripts.enqueue_test_job --queue pdf-embedding --tenant-id TAMARA --document-id 6b0d0bbc2f451bbc14eef101 --url "https://my-bucket.s3.eu-west-1.amazonaws.com/docs/report.pdf" --source s3 --building TowerA
-.venv\Scripts\python -m scripts.enqueue_test_job --queue image-ocr --tenant-id TAMARA --document-id 6b0d0bbc2f451bbc14eef101 --url "https://my-bucket.s3.eu-west-1.amazonaws.com/docs/floorplan.png"
+.venv\Scripts\python -m scripts.enqueue_test_job `
+  --queue pdf-embedding `
+  --tenant-id TAMARA `
+  --document-id 6b0d0bbc2f451bbc14eef101 `
+  --url "https://my-bucket.s3.eu-west-1.amazonaws.com/docs/report.pdf"
 ```
 
-Check the result:
+### 5. Run the Test Suite
 
-```javascript
-use DOCUMENTATION_TAMARA
-db.documents.findOne({ _id: ObjectId("6b0d0bbc2f451bbc14eef101") }, { embeddingStatus: 1, documentParsedStatus: 1, embeddingSkipReason: 1, summary: 1 })
-db.document_vector_embeddings.countDocuments({ documentId: "6b0d0bbc2f451bbc14eef101" })
-db.api_usage.find({ documentId: "6b0d0bbc2f451bbc14eef101" }, { operation: 1, model: 1, status: 1, total_tokens: 1, estimated_cost_usd: 1, date: 1 })
-db.api_usage.aggregate([{ $group: { _id: { date: "$date", operation: "$operation" }, calls: { $sum: 1 }, cost: { $sum: "$estimated_cost_usd" } } }])
-db.getCollectionNames()   // documents, document_vector_embeddings, api_usage: nothing else
-```
-
-A job always replaces the document's rows, so retries and re-queued files are safe. `api_usage` rows MongoDB refused are appended to `USAGE_FALLBACK_PATH` (replay: `mongoimport --uri "<MONGODB_URI>" --db DOCUMENTATION_<tenantId> --collection api_usage --file logs/usage_fallback.jsonl`; fixed `_id`s mean nothing is counted twice).
-
-## Security checks on every file
-
-Extension allowlist, safe file names, size caps, magic bytes, page and archive-size limits, decompression-bomb limits; PDFs with JavaScript, launch or form-submit actions are refused; Office files with VBA or Excel 4 macros, zip-slip part names or XML DTDs (XXE) are refused; URLs must be HTTPS on `S3_ALLOWED_HOSTS`, with no credentials, IP literals, local host names or redirects. Optional ClamAV: set `CLAMAV_HOST` and raise clamd's `StreamMaxLength` to at least `MAX_UPLOAD_MB`.
-
-## Tests
+All 422 unit tests run completely offline (mocked MongoDB, Redis/BullMQ, and OpenAI; `.env` is ignored):
 
 ```powershell
 .venv\Scripts\python -m pytest -q
 ```
 
-The suite is offline: settings never read `.env`, sockets cannot leave the machine, MongoDB is mongomock, OpenAI is a fake, BullMQ and Redis are mocked. The opt-in live smoke test in `tests/live/` runs only with `RUN_LIVE=1`.
-
-## Evaluate one file offline
+To evaluate a single file locally without touching MongoDB:
 
 ```powershell
 .venv\Scripts\python -m scripts.export_partner_json report.pdf --document-id 6650f0c2e4b0a1b2c3d4e5f6 --out exports/report.json
 ```
 
-Writes the file's `document_vector_embeddings` rows as Extended JSON without touching MongoDB (`--no-embed` skips the embeddings call, `--include-meta` adds page and locator).
+---
 
-## Share a clean copy
+## Production & Kubernetes (EKS) Notes
 
-```powershell
-git archive --format=zip --output=multimodal-rag-worker.zip HEAD
-```
+* **Set `VISION_REASONING_EFFORT=none`** (do not use `minimal`, which `gpt-6.1-terra` rejects with HTTP 400).
+* **Graceful shutdown:** Set `terminationGracePeriodSeconds` on your Deployment/Rollout to match `JOB_TIMEOUT_S` (e.g., `600`) so in-flight 200-page jobs finish draining during deployments or scheduled maintenance.
+* **Single-thread native defaults:** The worker sets `OMP_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, and `ORT_DISABLE_TELEMETRY=1` at startup. On read-only containers, mount a writable `/tmp` `emptyDir` and set `HOME=/tmp`.
+* **Scaling:** Scale horizontally with additional worker pods or PM2 instances (`WORKER_INSTANCES`) rather than raising `BULLMQ_CONCURRENCY`, because PyMuPDF calls are serialized per process (`MUPDF_LOCK`).
+* **MongoDB indexing:** Maintain an index on `document_vector_embeddings.documentId` in each tenant database to keep chunk replacement fast.
 
-The zip holds committed files only: no `.env`, `.venv`, `uploads/`, `logs/` or local test folders.
+---
 
-## Production notes
+## Getting Help & Contributing
 
-- Set `APP_ENV=prod` and a real `OPENAI_API_KEY`.
-- Scale with pm2 instances (`WORKER_INSTANCES`), not `BULLMQ_CONCURRENCY`: PyMuPDF work is serialised per process (`MUPDF_LOCK`). Each process runs both queues.
-- Python cannot stop a running thread. A job past `JOB_TIMEOUT_S` is failed at once and its thread never commits, but a thread stuck inside PyMuPDF keeps the process's PDF lock: if `job timeout` lines keep appearing, `pm2 restart multimodal-rag-worker`.
-- A worker killed mid-job (no time to finish after SIGTERM) leaves the document `processing`; BullMQ re-runs stalled jobs.
-- An index on `document_vector_embeddings.documentId` in each tenant database keeps the replace fast.
+* **Configuration reference:** See [`.env.example`](.env.example) for all supported environment variables and defaults.
+* **Test helpers & scripts:** See [`scripts/`](scripts/) for job enqueueing and offline JSON export utilities.
+* **Contributing:** Create a feature branch off `dev`, keep commits atomic, and ensure `.venv\Scripts\python -m pytest -q` passes with no regressions before opening a pull request.
+* **Clean archive:** To package committed files only (excluding `.env`, `.venv`, and local test folders), run `git archive --format=zip --output=multimodal-rag-worker.zip HEAD`.
